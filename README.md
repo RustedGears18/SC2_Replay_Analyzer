@@ -6,10 +6,11 @@ Drop it on your machine, point `.env` at your StarCraft II `Replays\Multiplayer`
 
 ## Features
 
-- **True Real-Time APM & EPM:** Parses raw game events to compute accurate real-time APM, Effective Actions Per Minute (EPM), and click-efficiency % (fixing `sc2reader`'s LotV 1.4× winner-APM inflation bug).
-- **Light-Mode, Race-Themed 1080p Dashboards:** Automatically styles each player's stat card and coaching panel to match their race in that match (**Terran** cobalt-steel, **Zerg** royal-purple, **Protoss** Khala-gold) with faction emblems, high-contrast typography, and an Economy & Supply Milestone table flagging supply blocks and `1,000+` unspent mineral banks.
+- **Race-Fair Real-Time APM & EPM:** Parses raw game events to compute Blizzard/Scelight-accurate real-time APM, Effective Actions Per Minute (EPM), and click-efficiency % equally across Terran, Zerg, and Protoss—counting standalone repeat production commands (e.g., Zerg holding `D`/`Z` on Larvae), preserving rapid-fire targeted macro (`SpawnLarva`, `CreepTumor`, `WarpIn`, `MULE`), ignoring SC2 engine auto-deselects, and fixing `sc2reader`'s LotV 1.4× winner-APM inflation bug.
+- **Light-Mode, Race-Themed 1080p Dashboards + Visual Maps:** Automatically styles each player's stat card and coaching panel to match their race (**Terran** cobalt-steel, **Zerg** royal-purple, **Protoss** Khala-gold) with faction emblems, clickable **Liquipedia map links**, and an inline **overhead minimap preview** extracted directly from your local SC2 map cache.
+- **Expandable Below-the-Fold SC2 Post-Game Graphs:** Keeps the primary coaching dashboard cleanly fitted to 1080p above the fold, with an expandable drawer underneath displaying interactive hoverable SVG line charts for **Army Value**, **Resource Collection Rate**, **Active Workers**, and **Unspent Resources** (toggleable between **Team Totals** and **Per Player**).
 - **Balanced, Consistent Coaching (2v2 & 1v1):**
-  - **2v2 / Team Games:** Generates consistent, constructive coaching for both you and your teammate (1 concrete strength + 2–3 timestamped fixes + 3 actionable next-game drills).
+  - **2v2 / Team Games:** Generates consistent, constructive coaching for both players (**2 concrete strengths** + 2–3 highest-impact timestamped fixes + 3 actionable next-game drills).
   - **1v1 Games:** Pairs your coaching panel with an **Opponent Breakdown & Counter-Strategy** panel.
 - **Multi-Model Gemini Fallback Cascade:** Configure an ordered list of Gemini models in `.env` (best model first). If your preferred model hits daily quota (`429`) or high demand (`503`), the script automatically cascades down to the next available model and records the model, token breakdown, latency, and estimated API cost in the report footer.
 - **SQLite Match Catalog & Historical Context (`sc2_coaching.db`):**
@@ -54,7 +55,7 @@ PRIMARY_PLAYER=YourSC2Handle
 ALLY_PLAYER=TeammateSC2Handle
 ALLY_DISPLAY_NAME=TeammateFirstName
 TIMEZONE=America/Denver
-GEMINI_MODELS=gemini-3.8-flash,gemini-3.6-flash,gemini-3.5-flash,gemini-3.5-flash-lite
+GEMINI_MODELS=gemini-4-neon,gemini-4-helium,gemini-4-hydrogen,gemini-3.8-flash,gemini-3.6-flash,gemini-3.5-flash,gemini-3.5-flash-lite
 THINKING_LEVEL=MEDIUM
 RENAME_MODE=move
 SHORT_REPLAY_ACTION=delete
@@ -86,6 +87,7 @@ This parses the newest replay in `REPLAY_DIR`, preloads career history from `sc2
 | `python analyze_matches.py --min-seconds 60` | Skip replays shorter than 60 seconds |
 | `python analyze_matches.py --no-open` | Generate reports silently without opening the browser |
 | `python analyze_matches.py --sync-db` | Rebuild `sc2_coaching.db` and `index.html` from existing JSONs (no API calls) |
+| `python analyze_matches.py --recalc-epm` | Recompute race-fair APM/EPM, graph series, and minimap PNGs for all archived replays (no API calls) |
 | `python analyze_matches.py --cleanup` | Move existing `_analyzed` replays into `_Analyzed\YYYY-MM\`, remove `<30s` instant-leave games, and apply `RETENTION_DAYS` |
 
 ## Output Structure

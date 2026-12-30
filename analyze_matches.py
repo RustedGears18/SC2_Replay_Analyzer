@@ -9,22 +9,23 @@ Environment (.env) Setup:
   never committed to Git.
 
   Key `.env` variables:
-    GEMINI_API_KEY     (required) Your Google AI Studio API key
-    REPLAY_DIR         (required) Full path to your SC2 Multiplayer Replays folder
-    COACHING_ROOT      (optional) Output folder for JSON, HTML, SQLite DB, and index.html
-    PRIMARY_PLAYER     (required) Your exact in-game SC2 handle
-    ALLY_PLAYER        (optional) Your regular 2v2 teammate's SC2 handle
-    ALLY_DISPLAY_NAME  (optional) Friendly label shown next to ALLY_PLAYER
-    TIMEZONE           (optional) IANA timezone (default: America/Denver — US Mountain)
-    GEMINI_MODELS      (optional) Comma-separated model cascade, best model first
-    THINKING_LEVEL     (optional) LOW, MEDIUM, or HIGH (default: MEDIUM)
-    RENAME_MODE        (optional) "move" (_Analyzed\YYYY-MM\, default) or "suffix" (_analyzed in place)
+    GEMINI_API_KEY      (required) Your Google AI Studio API key
+    REPLAY_DIR          (required) Full path to your SC2 Multiplayer Replays folder
+    COACHING_ROOT       (optional) Output folder for JSON, HTML, maps, SQLite DB, and index.html
+    PRIMARY_PLAYER      (required) Your exact in-game SC2 handle
+    ALLY_PLAYER         (optional) Your regular 2v2 teammate's SC2 handle
+    ALLY_DISPLAY_NAME   (optional) Friendly label shown next to ALLY_PLAYER
+    TIMEZONE            (optional) IANA timezone (default: America/Denver — US Mountain)
+    GEMINI_MODELS       (optional) Comma-separated model cascade, best model first
+    THINKING_LEVEL      (optional) LOW, MEDIUM, or HIGH (default: MEDIUM)
+    RENAME_MODE         (optional) "move" (_Analyzed\YYYY-MM\, default) or "suffix" (_analyzed in place)
     SHORT_REPLAY_ACTION (optional) What to do with <min-seconds replays: "delete" (default), "move" (_Skipped\), or "keep"
-    RETENTION_DAYS     (optional) Auto-delete archived replays older than N days during cleanup (0 = keep forever)
+    RETENTION_DAYS      (optional) Auto-delete archived replays older than N days during cleanup (0 = keep forever)
 """
 
 import argparse
 import html as html_lib
+import io
 import json
 import os
 import re
@@ -32,6 +33,7 @@ import shutil
 import sqlite3
 import sys
 import time
+import urllib.parse
 import webbrowser
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -45,12 +47,23 @@ from google import genai
 from google.genai import types
 from pydantic import BaseModel, Field
 
+try:
+    import mpyq
+    from PIL import Image
+
+    HAS_MAP_EXTRACT = True
+except Exception:
+    HAS_MAP_EXTRACT = False
+
 # --- CONSTANTS ---
 ANALYZED_SUFFIX = "_analyzed"
 DEFAULT_MAX_REPLAYS = 1
 DEFAULT_MIN_DURATION_SEC = 30
 DEFAULT_TIMEZONE = "America/Denver"
 DEFAULT_MODELS = [
+    "gemini-4-neon",
+    "gemini-4-helium",
+    "gemini-4-hydrogen",
     "gemini-3.8-flash",
     "gemini-3.6-flash",
     "gemini-3.5-flash",
@@ -72,7 +85,7 @@ SKIP_UNITS = {"Larva", "Broodling", "BroodlingEscort", "MULE", "CreepTumor", "Cr
 NON_COMBAT_UNITS = {"SCV", "Drone", "Probe", "Overlord", "Overseer", "Observer"}
 EXPANSION_BUILDINGS = {"CommandCenter", "OrbitalCommand", "PlanetaryFortress", "Nexus", "Hatchery"}
 
-# Event classifications for true real-time APM and EPM
+# Event classifications for Blizzard/Scelight-accurate, race-fair real-time APM & EPM
 CMD_EVENT_TYPES = {
     "BasicCommandEvent",
     "TargetPointCommandEvent",
@@ -80,10 +93,15 @@ CMD_EVENT_TYPES = {
     "UpdateTargetPointCommandEvent",
     "UpdateTargetUnitCommandEvent",
 }
-SELECTION_EVENT_TYPES = {"SelectionEvent", "GetControlGroupEvent"}
 GROUP_EDIT_EVENT_TYPES = {"SetControlGroupEvent", "AddToControlGroupEvent", "DeleteControlGroupEvent"}
-SPAM_REPEAT_ABILITIES = {"RightClick", "Move", "Attack", "Stop", "HoldPosition", "Patrol", "Smart"}
+MOVEMENT_SPAM_ABILITIES = {"RightClick", "Move", "Attack", "Stop", "HoldPosition", "Patrol", "Smart"}
+MOVE_SPAM_WINDOW_SEC = 0.85
 REAL_FPS = 16.0 * 1.4  # Faster game speed in LotV: 22.4 game frames per real second
+
+BLIZZARD_MAP_CACHE_DIRS = [
+    Path(r"C:\ProgramData\Blizzard Entertainment\Battle.net\Cache"),
+    Path.home() / "Library" / "Application Support" / "Blizzard" / "StarCraft II" / "Maps",
+]
 
 
 @dataclass
@@ -93,6 +111,7 @@ class AppConfig:
     coaching_root: Path
     json_dir: Path
     html_dir: Path
+    maps_dir: Path
     index_html: Path
     db_path: Path
     archive_dir: Path
@@ -174,6 +193,7 @@ def load_config(require_api_key: bool = True, require_replay_dir: bool = True) -
         coaching_root=coaching_root,
         json_dir=coaching_root / "json",
         html_dir=coaching_root / "reports",
+        maps_dir=coaching_root / "maps",
         index_html=coaching_root / "index.html",
         db_path=coaching_root / "sc2_coaching.db",
         archive_dir=replay_dir / "_Analyzed",
@@ -210,11 +230,11 @@ class TimestampedPoint(BaseModel):
         description="Real match time as MM:SS (or range like 03:30-05:40), or empty string if general."
     )
     category: FindingCategory = Field(
-        description="Use 'strength' for a genuine highlight; otherwise classify the leak/focus area."
+        description="Use 'strength' for genuine positives/highlights; otherwise classify the improvement area."
     )
     title: str = Field(description="Short bold 2-5 word heading.")
     detail: str = Field(
-        description="Clear, concrete 1-2 sentence coaching insight backed by match JSON and career trends if available."
+        description="Concise 1-2 sentence coaching insight backed by match JSON and career trends if available."
     )
 
 
@@ -225,10 +245,10 @@ class ActionItem(BaseModel):
 
 class CoachingPanel(BaseModel):
     verdict: str = Field(
-        description="Balanced, direct 1-2 sentence overall takeaway referencing concrete numbers and any notable trend vs career baseline."
+        description="Balanced, direct 1-2 sentence overall takeaway highlighting both positives and key improvements."
     )
     points: list[TimestampedPoint] = Field(
-        description="3 or 4 specific observations: include 1 concrete 'strength' plus 2-3 highest-impact timestamped areas to improve."
+        description="4 or 5 specific observations: include 2 concrete 'strength' highlights plus 2-3 highest-impact timestamped areas to improve."
     )
     action_items: list[ActionItem] = Field(
         description="Exactly 3 concrete, high-impact drills or adjustments for next game."
@@ -293,7 +313,6 @@ def format_mmss(seconds: Optional[int]) -> str:
 
 
 def parse_to_local_dt(raw_dt, tz: ZoneInfo) -> Optional[datetime]:
-    """Convert sc2reader datetime or ISO timestamp string into configured local timezone."""
     if raw_dt is None:
         return None
     if isinstance(raw_dt, datetime):
@@ -319,9 +338,41 @@ def format_local_dt(raw_dt, tz: ZoneInfo, include_seconds: bool = False) -> str:
     return local_dt.strftime(fmt)
 
 
-def local_iso_str(raw_dt, tz: ZoneInfo) -> str:
-    local_dt = parse_to_local_dt(raw_dt, tz)
-    return local_dt.isoformat() if local_dt else str(raw_dt or "")
+# --- VISUAL MAP LINKS & LOCAL MINIMAP EXTRACTION ---
+def liquipedia_map_url(map_name: str) -> str:
+    """Build Liquipedia StarCraft II wiki URL for the given ladder map."""
+    clean = (map_name or "").strip()
+    # Liquipedia pages generally drop trailing LE / CE suffixes (and redirect if kept)
+    base = re.sub(r"\s+(LE|CE|TE)$", "", clean, flags=re.IGNORECASE).strip() or clean
+    slug = urllib.parse.quote(base.replace(" ", "_"), safe="_()-'")
+    return f"https://liquipedia.net/starcraft2/{slug}"
+
+
+def extract_local_minimap(map_name: str, map_hash: Optional[str], maps_dir: Path) -> Optional[str]:
+    """Extract Minimap.tga from Blizzard's local .s2ma map cache to a reusable PNG in maps_dir."""
+    if not map_hash or not HAS_MAP_EXTRACT:
+        return None
+    safe_slug = re.sub(r"[^A-Za-z0-9_-]+", "_", map_name.strip()).strip("_") or map_hash[:12]
+    maps_dir.mkdir(parents=True, exist_ok=True)
+    out_png = maps_dir / f"{safe_slug}.png"
+    if out_png.exists():
+        return out_png.name
+
+    for root in BLIZZARD_MAP_CACHE_DIRS:
+        candidate = root / map_hash[:2] / map_hash[2:4] / f"{map_hash}.s2ma"
+        if not candidate.exists():
+            continue
+        try:
+            archive = mpyq.MPQArchive(str(candidate))
+            tga_bytes = archive.read_file("Minimap.tga")
+            if not tga_bytes:
+                continue
+            with Image.open(io.BytesIO(tga_bytes)) as img:
+                img.convert("RGBA").save(str(out_png), format="PNG")
+            return out_png.name
+        except Exception:
+            continue
+    return None
 
 
 # --- SQLITE MATCH CATALOG & CAREER INTELLIGENCE ---
@@ -395,7 +446,6 @@ def init_db(db_path: Path) -> sqlite3.Connection:
 
 
 def extract_extra_player_metrics(pdata: dict) -> dict:
-    """Derive deterministic macro benchmark metrics from snapshots & build timeline."""
     snaps = pdata.get("snapshots") or []
     workers_4m = None
     min_rate_6m = None
@@ -439,7 +489,6 @@ def canonical_replay_name(name: str) -> str:
 
 
 def match_unique_key(raw_file: str, raw_date, tz: ZoneInfo) -> str:
-    """Unique match key combining UTC match timestamp and replay name so SC2 map-name reuse never collides."""
     canon = canonical_replay_name(raw_file)
     dt_obj = parse_to_local_dt(raw_date, tz)
     if dt_obj:
@@ -566,9 +615,7 @@ def upsert_match_to_db(
             ),
         )
 
-    # Store categorized coaching findings for recurring-habit analysis
     coaching = record.get("coaching") or {}
-    # Support both new ("primary") and legacy ("mack") JSON coaching keys
     primary_panel = coaching.get("primary") or coaching.get("mack") or {}
     for pt in primary_panel.get("points") or []:
         cur.execute(
@@ -600,8 +647,6 @@ def upsert_match_to_db(
 
 
 def sync_existing_jsons_to_db(conn: sqlite3.Connection, cfg: AppConfig) -> int:
-    """Import all existing JSON reports (newest file per replay) into SQLite."""
-    # Sort oldest-to-newest so if a replay has multiple reports, the newest wins cleanly
     json_files = sorted(cfg.json_dir.glob("*.json"), key=lambda p: p.stat().st_mtime)
     synced = 0
     for jp in json_files:
@@ -625,7 +670,6 @@ def build_player_career_context(
     current_mode: str,
     exclude_key: Optional[str] = None,
 ) -> Optional[dict]:
-    """Query compact historical stats from SQLite to preload into Gemini's coaching prompt."""
     pkey = player_name.lower()
     rows = conn.execute(
         """
@@ -660,7 +704,6 @@ def build_player_career_context(
     same_race = [r for r in hist if r["race"] == current_race]
     same_mode = [r for r in hist if r["game_type"] == current_mode]
 
-    # Top recurring non-strength finding titles/categories from past matches
     finding_rows = conn.execute(
         """
         SELECT f.category, COUNT(*) AS cnt
@@ -704,16 +747,32 @@ def build_player_career_context(
     }
 
 
-# --- REPLAY PARSING (TRUE REAL-TIME APM & EPM) ---
+# --- REPLAY PARSING (RACE-FAIR REAL-TIME APM & EPM + GRAPH SERIES) ---
 def compute_apm_epm(replay) -> dict[int, dict[str, float]]:
-    """Compute true real-time APM and EPM per player, avoiding sc2reader's LotV 1.4x winner bug."""
+    """
+    Compute Blizzard/Scelight-accurate, race-fair real-time APM & EPM per player:
+      - Fixes sc2reader's LotV 1.4x winner-APM bug by using real seconds for all players.
+      - Ignores engine-generated pure-deselect SelectionEvents (e.g. morphed Larva -> Egg).
+      - Counts standalone CommandManagerStateEvent(state=1) repeat production commands
+        (crucial for Zerg holding D/Z/V on Larvae, plus Terran/Protoss rapid unit queuing).
+      - Preserves all rapid-fire targeted macro/spell abilities (SpawnLarva, BuildCreepTumor,
+        WarpIn, CalldownMULE, Chrono, Build*, etc.) emitted via UpdateTarget* events.
+      - Filters only: (a) redundant consecutive selections/hotkey recalls with no intervening
+        action, and (b) rapid repeat movement/attack spam (<0.85s) of the same move ability.
+    """
     leave_real_sec: dict[int, float] = {}
+    upd_frames_by_pid: dict[int, set[int]] = {p.pid: set() for p in replay.players}
     for e in replay.game_events:
-        if type(e).__name__ == "PlayerLeaveEvent" and getattr(e, "player", None):
-            pid = e.player.pid
+        player = getattr(e, "player", None)
+        if not player or player.pid not in upd_frames_by_pid:
+            continue
+        tn = type(e).__name__
+        if tn == "PlayerLeaveEvent":
             t_real = e.frame / REAL_FPS
-            if pid not in leave_real_sec or t_real < leave_real_sec[pid]:
-                leave_real_sec[pid] = t_real
+            if player.pid not in leave_real_sec or t_real < leave_real_sec[player.pid]:
+                leave_real_sec[player.pid] = t_real
+        elif tn.startswith("UpdateTarget"):
+            upd_frames_by_pid[player.pid].add(e.frame)
 
     total_real_sec = max(float(replay.game_length.seconds), 1.0)
     state = {
@@ -721,8 +780,9 @@ def compute_apm_epm(replay) -> dict[int, dict[str, float]]:
             "apm_cnt": 0,
             "epm_cnt": 0,
             "pending_sel": False,
-            "last_cmd_t": -999.0,
-            "last_cmd_key": "",
+            "last_ab": "",
+            "last_move_t": -999.0,
+            "last_move_ab": "",
         }
         for p in replay.players
     }
@@ -735,7 +795,13 @@ def compute_apm_epm(replay) -> dict[int, dict[str, float]]:
         tname = type(e).__name__
         t_real = e.frame / REAL_FPS
 
-        if tname in SELECTION_EVENT_TYPES:
+        if tname == "SelectionEvent":
+            # Skip SC2 engine auto-deselects (morphed larva or killed unit removed from selection)
+            if not getattr(e, "new_units", None):
+                continue
+            st["apm_cnt"] += 1
+            st["pending_sel"] = True
+        elif tname == "GetControlGroupEvent":
             st["apm_cnt"] += 1
             st["pending_sel"] = True
         elif tname in GROUP_EDIT_EVENT_TYPES:
@@ -745,25 +811,35 @@ def compute_apm_epm(replay) -> dict[int, dict[str, float]]:
                 st["pending_sel"] = False
             st["epm_cnt"] += 1
         elif tname in CMD_EVENT_TYPES:
+            ability = getattr(e, "ability_name", "") or st["last_ab"]
+            if not tname.startswith("UpdateTarget"):
+                st["last_ab"] = ability
             st["apm_cnt"] += 1
-            ability = getattr(e, "ability_name", "") or ""
-            is_update = tname.startswith("UpdateTarget")
-            is_spam_repeat = (
-                (is_update and (t_real - st["last_cmd_t"]) < 1.5)
-                or (
-                    ability in SPAM_REPEAT_ABILITIES
-                    and ability == st["last_cmd_key"]
-                    and (t_real - st["last_cmd_t"]) < 1.0
-                )
+            is_move_spam = (
+                ability in MOVEMENT_SPAM_ABILITIES
+                and ability == st["last_move_ab"]
+                and (t_real - st["last_move_t"]) < MOVE_SPAM_WINDOW_SEC
             )
-            if not is_spam_repeat:
+            if not is_move_spam:
                 if st["pending_sel"]:
                     st["epm_cnt"] += 1
                     st["pending_sel"] = False
                 st["epm_cnt"] += 1
-                st["last_cmd_t"] = t_real
-                if not is_update:
-                    st["last_cmd_key"] = ability
+                if ability in MOVEMENT_SPAM_ABILITIES:
+                    st["last_move_t"] = t_real
+                    st["last_move_ab"] = ability
+        elif (
+            tname == "CommandManagerStateEvent"
+            and getattr(e, "state", None) == 1
+            and e.frame not in upd_frames_by_pid[player.pid]
+        ):
+            # Standalone repeat of BasicCommandEvent (e.g., holding D/Z for Larva morphs or rapid unit training)
+            st["apm_cnt"] += 1
+            if st["last_ab"] not in MOVEMENT_SPAM_ABILITIES:
+                if st["pending_sel"]:
+                    st["epm_cnt"] += 1
+                    st["pending_sel"] = False
+                st["epm_cnt"] += 1
 
     results: dict[int, dict[str, float]] = {}
     for p in replay.players:
@@ -805,6 +881,7 @@ def parse_replay(path: Path, cfg: AppConfig) -> dict:
             "buildings_and_upgrades": [],
             "unit_counts": {},
             "snapshots": [],
+            "graph_series": [],
         }
         for p in r.players
     }
@@ -823,20 +900,41 @@ def parse_replay(path: Path, cfg: AppConfig) -> dict:
         elif e.name == "UpgradeCompleteEvent" and e.pid in players:
             if not e.upgrade_type_name.startswith(SKIP_PREFIXES):
                 players[e.pid]["buildings_and_upgrades"].append(f"{real_sec}s:UPG:{e.upgrade_type_name}")
-        elif e.name == "PlayerStatsEvent" and e.pid in players and e.second % 60 == 0:
-            used = int(e.food_used)
-            made = int(e.food_made)
-            players[e.pid]["snapshots"].append({
-                "t_sec": real_sec,
-                "workers": e.workers_active_count,
-                "min_unspent": e.minerals_current,
-                "gas_unspent": e.vespene_current,
-                "min_rate": e.minerals_collection_rate,
-                "gas_rate": e.vespene_collection_rate,
-                "supply_used": used,
-                "supply_made": made,
-                "supply": f"{used}/{made}",
-            })
+        elif e.name == "PlayerStatsEvent" and e.pid in players:
+            army_val = int(
+                (getattr(e, "minerals_used_active_forces", 0) or 0)
+                + (getattr(e, "vespene_used_active_forces", 0) or 0)
+            )
+            income_rate = int(
+                (getattr(e, "minerals_collection_rate", 0) or 0)
+                + (getattr(e, "vespene_collection_rate", 0) or 0)
+            )
+            unspent_total = int((e.minerals_current or 0) + (e.vespene_current or 0))
+            # Higher-resolution series (every 30 game sec ~ 21 real sec) for post-game charts
+            if e.second % 30 == 0:
+                players[e.pid]["graph_series"].append({
+                    "t": real_sec,
+                    "army": army_val,
+                    "income": income_rate,
+                    "workers": int(e.workers_active_count or 0),
+                    "bank": unspent_total,
+                })
+            # Compact 60-game-sec snapshots for Gemini coaching payload & milestone table
+            if e.second % 60 == 0:
+                used = int(e.food_used)
+                made = int(e.food_made)
+                players[e.pid]["snapshots"].append({
+                    "t_sec": real_sec,
+                    "workers": e.workers_active_count,
+                    "min_unspent": e.minerals_current,
+                    "gas_unspent": e.vespene_current,
+                    "min_rate": e.minerals_collection_rate,
+                    "gas_rate": e.vespene_collection_rate,
+                    "army_value": army_val,
+                    "supply_used": used,
+                    "supply_made": made,
+                    "supply": f"{used}/{made}",
+                })
 
     for pdata in players.values():
         snaps = pdata["snapshots"]
@@ -857,10 +955,15 @@ def parse_replay(path: Path, cfg: AppConfig) -> dict:
         combat_units.sort(key=lambda kv: kv[1], reverse=True)
         pdata["top_units"] = [f"{u} x{c}" for u, c in combat_units[:5]]
 
+    map_hash = getattr(r, "map_hash", None)
+    minimap_png = extract_local_minimap(r.map_name, map_hash, cfg.maps_dir)
     length_sec = r.game_length.seconds
     return {
         "file": canonical_replay_name(path.name),
         "map": r.map_name,
+        "map_hash": map_hash,
+        "map_url": liquipedia_map_url(r.map_name),
+        "minimap_png": minimap_png,
         "game_type": r.game_type,
         "length_sec": length_sec,
         "length_mmss": format_mmss(length_sec),
@@ -871,7 +974,14 @@ def parse_replay(path: Path, cfg: AppConfig) -> dict:
     }
 
 
-# --- BALANCED PROMPTING & MULTI-MODEL CASCADE ---
+def strip_graph_series_for_prompt(match_data: dict) -> dict:
+    """Keep Gemini input lean by omitting high-frequency graph_series (snapshots already cover coaching)."""
+    slim = dict(match_data)
+    slim["players"] = [{k: v for k, v in p.items() if k != "graph_series"} for p in match_data.get("players", [])]
+    return slim
+
+
+# --- BALANCED PROMPTING (WITH MORE POSITIVES) & MULTI-MODEL CASCADE ---
 def build_coaching_prompt(
     match_data: dict,
     cfg: AppConfig,
@@ -887,16 +997,19 @@ def build_coaching_prompt(
 
     common_rules = """
 Coaching tone & consistency rules:
-- Use the SAME balanced, constructive, data-driven coaching tone for every coached player: direct and honest about the biggest mistakes, while clearly acknowledging what they executed well. No harsh insults and no fluff.
-- For each coached player's `points` list (3-4 items): include 1 concrete `strength` point (what worked well) plus 2-3 highest-impact timestamped areas to fix (macro leaks, supply blocks, worker saturation, upgrade/expansion timings, EPM efficiency, scouting, or unit composition).
-- Give exactly 3 concrete, immediately actionable next-game drills in `action_items`.
+- Use the SAME balanced, constructive, data-driven coaching tone for every coached player: celebrate concrete wins and smart decisions while still giving honest, specific macro/micro feedback.
+- For each coached player's `points` list (4-5 concise items):
+  * Include **2 concrete `strength` points** (`category: "strength"`) calling out genuine positives from the match (e.g., strong expansion timing, good worker saturation, crisp EPM efficiency, timely tech/upgrades, good army value spike, smart defense/scouting, or improvements vs career averages).
+  * Include **2-3 highest-impact timestamped areas to improve** (`macro`, `supply`, `workers`, `upgrades`, `scouting`, `composition`, `epm`, or `micro`).
+- Give exactly **3 concrete, immediately actionable next-game drills** in `action_items`.
+- Keep every point crisp (1-2 tight sentences) so the 1080p report stays clean and scannable.
 
 Data accuracy & historical context rules:
 - Use `peak_workers` (NOT total workers born in `unit_counts`) for worker saturation.
-- Use `avg_apm`, `avg_epm`, and `epm_efficiency_pct` accurately.
+- Use `avg_apm`, `avg_epm`, and `epm_efficiency_pct` accurately (EPM is race-fair across Terran, Zerg, and Protoss).
 - Use `team` IDs to identify allies and opponents.
 - Convert `t_sec` and building/upgrade timestamps (already in real seconds) to `MM:SS`.
-- When `career_context` is provided, compare this match against the player's historical averages and recurring focus areas (e.g., calling out an EPM jump, better/worse worker saturation, or a persistent macro leak).
+- When `career_context` is provided, compare this match against the player's historical averages and recurring focus areas (highlight improvements as well as persistent leaks).
 - Never invent timings, buildings, or units not present in the JSON.
 - If `result` is null/None, do not assume win or loss.
 """
@@ -914,8 +1027,8 @@ Deliver consistent, balanced, high-signal coaching for BOTH players, including t
         role_block = f"""You are an expert StarCraft II coach analyzing a parsed 1v1 replay JSON.
 
 Panels:
-- `primary` panel: "{cfg.primary_player}" — balanced, constructive coaching (1 concrete strength + 2-3 highest-impact timestamped fixes + 3 next-game drills).
-- `secondary` panel: Opponent Breakdown & Counter-Strategy — analyze the opponent's build order, key tech/upgrade timings, economy curve, and army composition (3-4 timestamped observations) plus 3 concrete counter-strategy adjustments for next time.
+- `primary` panel: "{cfg.primary_player}" — balanced, constructive coaching (2 concrete strengths + 2-3 highest-impact timestamped fixes + 3 next-game drills).
+- `secondary` panel: Opponent Breakdown & Counter-Strategy — analyze the opponent's build order, key tech/upgrade timings, economy curve, and army composition (4 timestamped observations) plus 3 concrete counter-strategy adjustments for next time.
 """
 
     context_block = (
@@ -954,7 +1067,8 @@ def generate_coaching_data(
     exhausted_models: set[str],
 ) -> tuple[CoachingPayload, dict]:
     prompt = build_coaching_prompt(match_data, cfg, career_context)
-    contents = f"{prompt}\n\nMatch JSON:\n{json.dumps(match_data)}"
+    slim_match = strip_graph_series_for_prompt(match_data)
+    contents = f"{prompt}\n\nMatch JSON:\n{json.dumps(slim_match)}"
 
     active_models = [m for m in model_list if m not in exhausted_models] or list(model_list)
     attempted_models: list[str] = []
@@ -967,40 +1081,67 @@ def generate_coaching_data(
         is_last = idx == len(active_models) - 1
         max_attempts = 3 if is_last else 1
         attempted_models.append(model_id)
+        use_thinking = True
 
         for attempt in range(1, max_attempts + 1):
             try:
                 print(f"  Requesting coaching from {model_id}...")
+                gen_cfg_kwargs = {
+                    "response_mime_type": "application/json",
+                    "response_schema": CoachingPayload,
+                }
+                if use_thinking:
+                    gen_cfg_kwargs["thinking_config"] = types.ThinkingConfig(
+                        thinking_level=cfg.thinking_level
+                    )
                 response = client.models.generate_content(
                     model=model_id,
                     contents=contents,
-                    config=types.GenerateContentConfig(
-                        response_mime_type="application/json",
-                        response_schema=CoachingPayload,
-                        thinking_config=types.ThinkingConfig(thinking_level=cfg.thinking_level),
-                    ),
+                    config=types.GenerateContentConfig(**gen_cfg_kwargs),
                 )
                 chosen_model = model_id
                 break
             except Exception as exc:
                 last_exc = exc
                 err_txt = str(exc)
+
+                # If a model rejects thinking_config (400), retry once on same model without it
+                if use_thinking and "400" in err_txt and "thinking" in err_txt.lower():
+                    print(f"  {model_id} rejected thinking_config; retrying without thinking_level...")
+                    use_thinking = False
+                    try:
+                        response = client.models.generate_content(
+                            model=model_id,
+                            contents=contents,
+                            config=types.GenerateContentConfig(
+                                response_mime_type="application/json",
+                                response_schema=CoachingPayload,
+                            ),
+                        )
+                        chosen_model = model_id
+                        break
+                    except Exception as retry_exc:
+                        last_exc = retry_exc
+                        err_txt = str(retry_exc)
+
                 is_quota_or_missing = any(
                     k in err_txt for k in ("429", "RESOURCE_EXHAUSTED", "404", "NOT_FOUND")
                 )
-                is_overload = any(k in err_txt for k in ("503", "UNAVAILABLE", "500", "DEADLINE_EXCEEDED"))
+                is_overload = any(
+                    k in err_txt for k in ("503", "UNAVAILABLE", "504", "DEADLINE_EXCEEDED", "500", "timed out")
+                )
 
                 if is_quota_or_missing:
-                    print(f"  {model_id} unavailable/quota-exhausted; falling back to next model...")
+                    print(f"  {model_id} quota-exhausted/unavailable; cascading to next model...")
                     exhausted_models.add(model_id)
                     break
                 if is_overload:
                     if not is_last:
-                        print(f"  {model_id} experiencing high demand (503); cascading to next model...")
+                        print(f"  {model_id} overloaded/timed out; cascading to next model...")
                         break
                     if attempt < max_attempts:
                         wait_s = 3 * (2 ** (attempt - 1))
-                        print(f"  {model_id} transient 503 (attempt {attempt}/{max_attempts}); retrying in {wait_s}s...")
+                        print(f"  {model_id} transient error (attempt {attempt}/{max_attempts}); retrying in {wait_s}s...")
                         time.sleep(wait_s)
                         continue
                 raise
@@ -1047,7 +1188,7 @@ def generate_coaching_data(
     return coaching, gen_meta
 
 
-# --- HTML RENDERING (LIGHT MODE + RACE-THEMED) ---
+# --- HTML RENDERING (LIGHT MODE + RACE-THEMED + EXPANDABLE SC2 GRAPHS + VISUAL MAP) ---
 def pick_milestone_timestamps(players: list[dict], max_rows: int = 5) -> list[int]:
     all_ts = sorted({s["t_sec"] for p in players for s in p.get("snapshots", []) if s["t_sec"] > 0})
     if len(all_ts) <= max_rows:
@@ -1080,6 +1221,66 @@ def order_players(players: list[dict], cfg: AppConfig) -> list[dict]:
     return sorted(players, key=sort_key)
 
 
+def build_chart_payload(players: list[dict], primary_team: int) -> dict:
+    """Prepare clean, aligned time-series arrays for interactive Team & Player SVG charts."""
+    all_t = sorted({pt["t"] for p in players for pt in (p.get("graph_series") or [])})
+    if not all_t:
+        # Fallback to snapshots if graph_series missing
+        all_t = sorted({s["t_sec"] for p in players for s in (p.get("snapshots") or [])})
+
+    player_colors = ["#1d4ed8", "#7e22ce", "#dc2626", "#d97706", "#0d9488", "#be185d"]
+    player_series = []
+    for idx, p in enumerate(players):
+        raw = p.get("graph_series") or [
+            {
+                "t": s["t_sec"],
+                "army": s.get("army_value", 0),
+                "income": (s.get("min_rate", 0) or 0) + (s.get("gas_rate", 0) or 0),
+                "workers": s.get("workers", 0),
+                "bank": (s.get("min_unspent", 0) or 0) + (s.get("gas_unspent", 0) or 0),
+            }
+            for s in (p.get("snapshots") or [])
+        ]
+        lookup = {pt["t"]: pt for pt in raw}
+        last_vals = {"army": 0, "income": 0, "workers": 0, "bank": 0}
+        aligned = {"army": [], "income": [], "workers": [], "bank": []}
+        for t in all_t:
+            if t in lookup:
+                last_vals = lookup[t]
+            for metric in ("army", "income", "workers", "bank"):
+                aligned[metric].append(int(last_vals.get(metric, 0)))
+        player_series.append({
+            "label": f"{p['name']} ({p['race'][0]} · T{p['team']})",
+            "team": p["team"],
+            "color": player_colors[idx % len(player_colors)],
+            **aligned,
+        })
+
+    # Aggregate Team 1 (Your Team) vs Team 2 (Opponents)
+    team_ids = sorted({p["team"] for p in players}, key=lambda tid: (0 if tid == primary_team else 1, tid))
+    team_series = []
+    team_palette = ["#1d4ed8", "#dc2626", "#0d9488", "#d97706"]
+    for idx, tid in enumerate(team_ids):
+        members = [ps for ps in player_series if ps["team"] == tid]
+        names = " + ".join(p["name"] for p in players if p["team"] == tid)
+        tag = "Your Team" if tid == primary_team else f"Opponents (T{tid})"
+        agg = {}
+        for metric in ("army", "income", "workers", "bank"):
+            agg[metric] = [sum(m[metric][i] for m in members) for i in range(len(all_t))]
+        team_series.append({
+            "label": f"{tag}: {names}",
+            "color": team_palette[idx % len(team_palette)],
+            **agg,
+        })
+
+    return {
+        "times": all_t,
+        "labels": [format_mmss(t) for t in all_t],
+        "teams": team_series,
+        "players": player_series,
+    }
+
+
 def render_coaching_panel_html(
     title: str,
     subtitle_tag: str,
@@ -1093,8 +1294,11 @@ def render_coaching_panel_html(
     icon = race_icon_svg(race)
     esc = html_lib.escape
 
+    # Sort strengths first so positives lead cleanly before improvements
+    ordered_points = sorted(panel.points, key=lambda pt: (0 if pt.category == "strength" else 1))
+
     points_html = []
-    for pt in panel.points:
+    for pt in ordered_points:
         is_strength = pt.category == "strength"
         card_cls = "point-card is-strength" if is_strength else "point-card"
         ts_badge = f'<span class="ts-pill">{esc(pt.timestamp)}</span>' if pt.timestamp else ""
@@ -1207,7 +1411,7 @@ def render_html_report(
         pres = p.get("result") or "Unknown"
         pres_cls = "win" if pres == "Win" else ("loss" if pres == "Loss" else "unknown")
         eff = p.get("epm_efficiency_pct", 0)
-        eff_cls = "eff-good" if eff >= 60 else ("eff-mid" if eff >= 45 else "eff-low")
+        eff_cls = "eff-good" if eff >= 65 else ("eff-mid" if eff >= 50 else "eff-low")
 
         cards_html.append(
             f'<div class="player-card {theme_cls}">'
@@ -1301,6 +1505,38 @@ def render_html_report(
                 )
         tbody_rows.append(f"<tr>{''.join(tds)}</tr>")
 
+    # Visual Map Links & Modal
+    map_url = match_data.get("map_url") or liquipedia_map_url(match_data["map"])
+    minimap_png = match_data.get("minimap_png")
+    map_preview_btn = (
+        '<button type="button" class="map-btn" onclick="openMapModal()">Map Preview</button>'
+        if minimap_png
+        else ""
+    )
+    map_modal_html = (
+        f"""
+        <div id="mapModal" class="modal-backdrop" onclick="closeMapModal(event)">
+          <div class="modal-card">
+            <div class="modal-head">
+              <h3>{esc(match_data["map"])} — Overhead Minimap</h3>
+              <div class="modal-actions">
+                <a class="map-wiki-link" href="{esc(map_url)}" target="_blank" rel="noopener">Open Liquipedia Map Info &nearr;</a>
+                <button type="button" class="modal-close" onclick="closeMapModal()">&times;</button>
+              </div>
+            </div>
+            <div class="modal-img-wrap">
+              <img src="../maps/{esc(minimap_png)}" alt="{esc(match_data['map'])} minimap">
+            </div>
+          </div>
+        </div>
+        """
+        if minimap_png
+        else ""
+    )
+
+    chart_payload = build_chart_payload(players, primary_p["team"])
+    chart_json_safe = json.dumps(chart_payload).replace("</", "<\\/")
+
     cost_str = (
         f"~${gen_meta['estimated_cost_usd']:.4f} est."
         if gen_meta.get("estimated_cost_usd") is not None
@@ -1364,21 +1600,22 @@ def render_html_report(
 
   * {{ box-sizing: border-box; margin: 0; padding: 0; }}
   html, body {{
-    height: 100%;
+    min-height: 100%;
     background: radial-gradient(circle at top right, #e2ebf8 0%, var(--canvas) 55%);
     color: var(--ink);
     font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
     -webkit-font-smoothing: antialiased;
   }}
 
+  /* Above-the-fold 1920x1080 Coaching Dashboard */
   .dashboard {{
     height: 100vh;
     max-width: 1920px;
     margin: 0 auto;
-    padding: 10px 14px;
+    padding: 9px 14px;
     display: flex;
     flex-direction: column;
-    gap: 10px;
+    gap: 8px;
   }}
 
   .top-bar {{
@@ -1386,37 +1623,42 @@ def render_html_report(
     background: var(--surface);
     border: 1px solid var(--border);
     border-radius: 12px;
-    padding: 8px 16px;
+    padding: 7px 14px;
     box-shadow: var(--shadow);
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 14px;
+    gap: 12px;
   }}
-  .top-left {{ display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }}
-  .top-left h1 {{ font-size: 20px; font-weight: 800; color: var(--ink); letter-spacing: -0.2px; }}
-  .top-right {{ display: flex; align-items: center; gap: 16px; font-size: 13.5px; color: var(--ink-soft); }}
+  .top-left {{ display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }}
+  .map-title-link {{
+    font-size: 20px; font-weight: 800; color: var(--ink); letter-spacing: -0.2px;
+    text-decoration: none; display: inline-flex; align-items: center; gap: 5px;
+  }}
+  .map-title-link:hover {{ color: #1d4ed8; text-decoration: underline; }}
+  .ext-icon {{ font-size: 13px; color: #64748b; }}
+  .map-btn {{
+    background: #f1f5f9; color: #1e293b; border: 1px solid #cbd5e1;
+    border-radius: 7px; padding: 3px 9px; font-size: 12px; font-weight: 700; cursor: pointer;
+  }}
+  .map-btn:hover {{ background: #e2e8f0; }}
+
+  .top-right {{ display: flex; align-items: center; gap: 14px; font-size: 13px; color: var(--ink-soft); }}
   .top-right strong {{ color: var(--ink); }}
   .back-link {{
-    text-decoration: none;
-    color: #1d4ed8;
-    font-weight: 600;
-    background: #eff6ff;
-    border: 1px solid #bfdbfe;
-    padding: 4px 10px;
-    border-radius: 8px;
-    font-size: 12.5px;
+    text-decoration: none; color: #1d4ed8; font-weight: 700;
+    background: #eff6ff; border: 1px solid #bfdbfe; padding: 4px 10px; border-radius: 8px; font-size: 12.5px;
   }}
   .back-link:hover {{ background: #dbeafe; }}
+  .graphs-jump-btn {{
+    background: #0f172a; color: #ffffff; border: none; border-radius: 8px;
+    padding: 5px 11px; font-size: 12px; font-weight: 700; cursor: pointer;
+  }}
+  .graphs-jump-btn:hover {{ background: #1e293b; }}
 
   .pill {{
-    display: inline-flex;
-    align-items: center;
-    padding: 3px 10px;
-    border-radius: 999px;
-    font-size: 12px;
-    font-weight: 700;
-    letter-spacing: 0.4px;
+    display: inline-flex; align-items: center; padding: 2px 9px; border-radius: 999px;
+    font-size: 11.5px; font-weight: 700; letter-spacing: 0.4px;
   }}
   .pill.win {{ background: #dcfce7; color: #166534; border: 1px solid #86efac; }}
   .pill.loss {{ background: #fee2e2; color: #991b1b; border: 1px solid #fca5a5; }}
@@ -1433,205 +1675,323 @@ def render_html_report(
     border: 1px solid var(--accent-border);
     border-top: 4px solid var(--accent);
     border-radius: 12px;
-    padding: 9px 12px;
+    padding: 8px 11px;
     box-shadow: var(--shadow);
   }}
-  .pcard-top {{ display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; gap: 6px; }}
+  .pcard-top {{ display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px; gap: 6px; }}
   .pcard-name-wrap {{ display: flex; align-items: center; gap: 6px; min-width: 0; }}
-  .pcard-name {{ font-size: 16px; font-weight: 800; color: var(--accent-dark); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }}
+  .pcard-name {{ font-size: 15.5px; font-weight: 800; color: var(--accent-dark); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }}
   .pcard-right {{ display: flex; align-items: center; gap: 6px; flex-shrink: 0; }}
-  .pcard-race {{ font-size: 12px; font-weight: 600; color: var(--muted); }}
+  .pcard-race {{ font-size: 11.5px; font-weight: 600; color: var(--muted); }}
   .role-chip {{ font-size: 10px; font-weight: 800; padding: 2px 6px; border-radius: 5px; letter-spacing: 0.4px; }}
   .role-chip.you {{ background: var(--accent); color: #ffffff; }}
   .role-chip.ally {{ background: var(--accent-soft); color: var(--accent-dark); border: 1px solid var(--accent-border); }}
-  .mini-pill {{ font-size: 11px; font-weight: 700; padding: 2px 7px; border-radius: 999px; }}
+  .mini-pill {{ font-size: 10.5px; font-weight: 700; padding: 2px 7px; border-radius: 999px; }}
   .mini-pill.win {{ background: #dcfce7; color: #166534; }}
   .mini-pill.loss {{ background: #fee2e2; color: #991b1b; }}
   .mini-pill.unknown {{ background: #fef9c3; color: #854d0e; }}
 
   .race-badge-icon {{
     display: inline-flex; align-items: center; justify-content: center;
-    width: 28px; height: 28px; border-radius: 8px;
+    width: 26px; height: 26px; border-radius: 7px;
     background: #ffffff; border: 1px solid var(--accent-border); color: var(--accent); flex-shrink: 0;
   }}
-  .race-badge-icon.small {{ width: 22px; height: 22px; border-radius: 6px; }}
-  .race-icon {{ width: 17px; height: 17px; }}
-  .race-badge-icon.small .race-icon {{ width: 14px; height: 14px; }}
+  .race-badge-icon.small {{ width: 21px; height: 21px; border-radius: 6px; }}
+  .race-icon {{ width: 16px; height: 16px; }}
+  .race-badge-icon.small .race-icon {{ width: 13px; height: 13px; }}
 
-  .metrics-grid {{ display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }}
+  .metrics-grid {{ display: grid; grid-template-columns: repeat(3, 1fr); gap: 5px; }}
   .metric {{
     background: rgba(255, 255, 255, 0.88);
     border: 1px solid #e2e8f0;
-    border-radius: 8px;
-    padding: 5px 8px;
+    border-radius: 7px;
+    padding: 4px 7px;
     display: flex; flex-direction: column; gap: 1px;
   }}
-  .m-lbl {{ font-size: 10.5px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.3px; color: var(--muted); }}
+  .m-lbl {{ font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.3px; color: var(--muted); }}
   .m-lbl em {{ font-style: normal; font-weight: 800; }}
   .eff-good {{ color: #15803d; }}
   .eff-mid {{ color: #b45309; }}
   .eff-low {{ color: #b91c1c; }}
-  .m-val {{ font-size: 15.5px; font-weight: 800; color: var(--ink); font-variant-numeric: tabular-nums; }}
+  .m-val {{ font-size: 15px; font-weight: 800; color: var(--ink); font-variant-numeric: tabular-nums; }}
 
   .coaching-grid {{
     flex: 1 1 auto; min-height: 0;
-    display: grid; grid-template-columns: 1fr 1fr; gap: 12px;
+    display: grid; grid-template-columns: 1fr 1fr; gap: 11px;
   }}
   .coach-panel {{
     background: var(--surface);
     border: 1px solid var(--accent-border);
     border-left: 5px solid var(--accent);
-    border-radius: 14px;
+    border-radius: 13px;
     box-shadow: var(--shadow);
     display: flex; flex-direction: column; min-height: 0; overflow: hidden;
   }}
   .panel-header {{
     background: var(--header-grad);
     border-bottom: 1px solid var(--accent-border);
-    padding: 10px 16px;
-    display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-shrink: 0;
+    padding: 8px 14px;
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-shrink: 0;
   }}
-  .panel-title-wrap {{ display: flex; align-items: center; gap: 10px; }}
-  .panel-header h2 {{ font-size: 17.5px; font-weight: 800; color: var(--accent-dark); }}
+  .panel-title-wrap {{ display: flex; align-items: center; gap: 9px; }}
+  .panel-header h2 {{ font-size: 16.5px; font-weight: 800; color: var(--accent-dark); }}
   .race-pill {{
-    font-size: 12px; font-weight: 700; color: var(--accent-dark);
+    font-size: 11.5px; font-weight: 700; color: var(--accent-dark);
     background: #ffffff; border: 1px solid var(--accent-border);
-    padding: 3px 10px; border-radius: 999px; white-space: nowrap;
+    padding: 2px 9px; border-radius: 999px; white-space: nowrap;
   }}
 
   .panel-body {{
     flex: 1 1 auto; min-height: 0;
-    padding: 12px 16px;
-    display: flex; flex-direction: column; justify-content: space-between; gap: 10px;
+    padding: 9px 14px;
+    display: flex; flex-direction: column; justify-content: space-between; gap: 7px;
     overflow-y: auto;
   }}
 
   .verdict-box {{
     background: var(--accent-soft);
     border: 1px solid var(--accent-border);
-    border-radius: 10px;
-    padding: 10px 13px;
+    border-radius: 9px;
+    padding: 7px 11px;
   }}
   .verdict-tag {{
-    display: inline-block; font-size: 11px; font-weight: 800;
-    text-transform: uppercase; letter-spacing: 0.5px; color: var(--accent); margin-bottom: 3px;
+    display: inline-block; font-size: 10.5px; font-weight: 800;
+    text-transform: uppercase; letter-spacing: 0.5px; color: var(--accent); margin-bottom: 2px;
   }}
-  .verdict-box p {{ font-size: 15.5px; font-weight: 600; line-height: 1.4; color: var(--ink); }}
+  .verdict-box p {{ font-size: 14.5px; font-weight: 600; line-height: 1.35; color: var(--ink); }}
 
-  .points-list {{ display: flex; flex-direction: column; gap: 8px; }}
+  .points-list {{ display: flex; flex-direction: column; gap: 5px; }}
   .point-card {{
     background: #f8fafc;
     border: 1px solid #e2e8f0;
     border-left: 3px solid var(--accent);
-    border-radius: 9px;
-    padding: 9px 12px;
+    border-radius: 8px;
+    padding: 6px 10px;
   }}
   .point-card.is-strength {{
     background: #f0fdf4;
     border-color: #bbf7d0;
     border-left-color: #16a34a;
   }}
-  .point-head {{ display: flex; align-items: center; gap: 7px; margin-bottom: 3px; flex-wrap: wrap; }}
+  .point-head {{ display: flex; align-items: center; gap: 6px; margin-bottom: 2px; flex-wrap: wrap; }}
   .ts-pill {{
-    font-family: Consolas, monospace; font-size: 12px; font-weight: 700;
-    background: var(--accent); color: #ffffff; padding: 2px 7px; border-radius: 5px;
+    font-family: Consolas, monospace; font-size: 11.5px; font-weight: 700;
+    background: var(--accent); color: #ffffff; padding: 1px 6px; border-radius: 5px;
   }}
   .cat-pill {{
-    font-size: 10.5px; font-weight: 800; letter-spacing: 0.4px;
-    background: #e2e8f0; color: #334155; padding: 2px 6px; border-radius: 5px;
+    font-size: 10px; font-weight: 800; letter-spacing: 0.4px;
+    background: #e2e8f0; color: #334155; padding: 1px 6px; border-radius: 5px;
   }}
   .cat-pill.strength {{ background: #dcfce7; color: #166534; border: 1px solid #86efac; }}
-  .point-title {{ font-size: 15px; font-weight: 800; color: var(--ink); }}
-  .point-detail {{ font-size: 14.5px; line-height: 1.42; color: var(--ink-soft); }}
+  .point-title {{ font-size: 14px; font-weight: 800; color: var(--ink); }}
+  .point-detail {{ font-size: 13.5px; line-height: 1.36; color: var(--ink-soft); }}
 
-  .units-ribbon {{ display: flex; align-items: center; flex-wrap: wrap; gap: 6px; font-size: 12.5px; }}
-  .units-label {{ font-weight: 700; color: var(--muted); text-transform: uppercase; font-size: 11px; letter-spacing: 0.4px; }}
+  .units-ribbon {{ display: flex; align-items: center; flex-wrap: wrap; gap: 5px; font-size: 12px; }}
+  .units-label {{ font-weight: 700; color: var(--muted); text-transform: uppercase; font-size: 10.5px; letter-spacing: 0.4px; }}
   .unit-chip {{
     background: var(--accent-soft); color: var(--accent-dark);
-    border: 1px solid var(--accent-border); padding: 2px 8px; border-radius: 6px; font-weight: 600;
+    border: 1px solid var(--accent-border); padding: 1px 7px; border-radius: 6px; font-weight: 600;
   }}
   .career-chip {{
     margin-left: auto; background: #f1f5f9; color: #475569;
-    border: 1px solid #cbd5e1; padding: 2px 8px; border-radius: 6px; font-weight: 600; font-size: 11.5px;
+    border: 1px solid #cbd5e1; padding: 1px 7px; border-radius: 6px; font-weight: 600; font-size: 11px;
   }}
 
   .actions-section {{
     background: linear-gradient(180deg, var(--accent-soft) 0%, #f8fafc 100%);
     border: 1px solid var(--accent-border);
-    border-radius: 10px;
-    padding: 10px 12px;
+    border-radius: 9px;
+    padding: 7px 10px;
   }}
   .actions-heading {{
-    font-size: 12px; font-weight: 800; text-transform: uppercase;
-    letter-spacing: 0.5px; color: var(--accent-dark); margin-bottom: 7px;
+    font-size: 11px; font-weight: 800; text-transform: uppercase;
+    letter-spacing: 0.5px; color: var(--accent-dark); margin-bottom: 5px;
   }}
-  .actions-grid {{ display: grid; gap: 8px; }}
+  .actions-grid {{ display: grid; gap: 7px; }}
   .actions-grid.cols-3 {{ grid-template-columns: repeat(3, 1fr); }}
   .actions-grid.cols-2 {{ grid-template-columns: repeat(2, 1fr); }}
-  .action-card {{ background: #ffffff; border: 1px solid #e2e8f0; border-radius: 8px; padding: 8px 10px; }}
+  .action-card {{ background: #ffffff; border: 1px solid #e2e8f0; border-radius: 7px; padding: 6px 8px; }}
   .action-title {{
-    display: flex; align-items: center; gap: 6px;
-    font-size: 13.5px; font-weight: 800; color: var(--accent-dark); margin-bottom: 3px;
+    display: flex; align-items: center; gap: 5px;
+    font-size: 13px; font-weight: 800; color: var(--accent-dark); margin-bottom: 2px;
   }}
   .action-num {{
     display: inline-flex; align-items: center; justify-content: center;
-    width: 18px; height: 18px; border-radius: 999px;
-    background: var(--accent); color: #ffffff; font-size: 11px; font-weight: 800; flex-shrink: 0;
+    width: 17px; height: 17px; border-radius: 999px;
+    background: var(--accent); color: #ffffff; font-size: 10.5px; font-weight: 800; flex-shrink: 0;
   }}
-  .action-desc {{ font-size: 13.2px; line-height: 1.38; color: var(--ink-soft); }}
+  .action-desc {{ font-size: 12.5px; line-height: 1.34; color: var(--ink-soft); }}
 
   .milestone-card {{
     flex-shrink: 0; background: var(--surface);
-    border: 1px solid var(--border); border-radius: 12px; box-shadow: var(--shadow); overflow: hidden;
+    border: 1px solid var(--border); border-radius: 11px; box-shadow: var(--shadow); overflow: hidden;
   }}
   .milestone-head {{
-    padding: 6px 14px; background: #f8fafc; border-bottom: 1px solid var(--border);
+    padding: 5px 12px; background: #f8fafc; border-bottom: 1px solid var(--border);
     display: flex; align-items: center; justify-content: space-between;
   }}
-  .milestone-head h3 {{ font-size: 13.5px; font-weight: 800; color: var(--ink); text-transform: uppercase; letter-spacing: 0.4px; }}
-  .legend {{ display: flex; gap: 12px; font-size: 11.5px; color: var(--muted); }}
-  .milestone-card table {{ width: 100%; border-collapse: collapse; font-size: 13px; }}
+  .milestone-head h3 {{ font-size: 12.5px; font-weight: 800; color: var(--ink); text-transform: uppercase; letter-spacing: 0.4px; }}
+  .legend {{ display: flex; gap: 12px; font-size: 11px; color: var(--muted); }}
+  .milestone-card table {{ width: 100%; border-collapse: collapse; font-size: 12.5px; }}
   .milestone-card th {{
-    text-align: left; padding: 5px 12px; background: #f1f5f9;
-    border-bottom: 1px solid var(--border); font-size: 12px; font-weight: 700; color: var(--ink);
+    text-align: left; padding: 4px 10px; background: #f1f5f9;
+    border-bottom: 1px solid var(--border); font-size: 11.5px; font-weight: 700; color: var(--ink);
   }}
   .th-sub {{ color: var(--muted); font-weight: 600; }}
   .milestone-card td {{
-    padding: 5px 12px; border-bottom: 1px solid #eef2f7;
+    padding: 4px 10px; border-bottom: 1px solid #eef2f7;
     color: var(--ink-soft); font-variant-numeric: tabular-nums;
   }}
   .milestone-card tbody tr:last-child td {{ border-bottom: none; }}
   .mono {{ font-family: Consolas, monospace; }}
-  .ts-col {{ font-weight: 800; color: var(--ink); width: 78px; }}
-  .sep {{ margin: 0 5px; color: #cbd5e1; }}
-  .flag-block {{ color: #b91c1c; background: #fee2e2; padding: 1px 5px; border-radius: 4px; }}
-  .flag-bank {{ color: #9a3412; background: #ffedd5; padding: 1px 5px; border-radius: 4px; font-weight: 700; }}
+  .ts-col {{ font-weight: 800; color: var(--ink); width: 72px; }}
+  .sep {{ margin: 0 4px; color: #cbd5e1; }}
+  .flag-block {{ color: #b91c1c; background: #fee2e2; padding: 1px 4px; border-radius: 4px; }}
+  .flag-bank {{ color: #9a3412; background: #ffedd5; padding: 1px 4px; border-radius: 4px; font-weight: 700; }}
   .dot {{
-    display: inline-block; width: 9px; height: 9px; border-radius: 999px;
-    margin-right: 6px; background: var(--accent); vertical-align: middle;
+    display: inline-block; width: 8px; height: 8px; border-radius: 999px;
+    margin-right: 5px; background: var(--accent); vertical-align: middle;
   }}
 
   .meta-footer {{
-    flex-shrink: 0; background: #f8fafc; border: 1px solid var(--border); border-radius: 10px;
-    padding: 6px 14px; display: flex; align-items: center; justify-content: space-between;
-    flex-wrap: wrap; gap: 10px; font-size: 12px; color: var(--muted);
+    flex-shrink: 0; background: #f8fafc; border: 1px solid var(--border); border-radius: 9px;
+    padding: 5px 12px; display: flex; align-items: center; justify-content: space-between;
+    flex-wrap: wrap; gap: 10px; font-size: 11.5px; color: var(--muted);
   }}
-  .meta-group {{ display: flex; align-items: center; flex-wrap: wrap; gap: 14px; }}
+  .meta-group {{ display: flex; align-items: center; flex-wrap: wrap; gap: 12px; }}
   .meta-item strong {{ color: var(--ink-soft); font-weight: 700; }}
+
+  /* Below-the-fold Expandable SC2 Post-Game Graphs */
+  .below-fold {{
+    max-width: 1920px;
+    margin: 0 auto;
+    padding: 4px 14px 28px 14px;
+  }}
+  .graphs-drawer {{
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    box-shadow: var(--shadow);
+    overflow: hidden;
+  }}
+  .graphs-drawer summary {{
+    list-style: none;
+    cursor: pointer;
+    padding: 12px 18px;
+    background: linear-gradient(90deg, #f8fafc 0%, #eff6ff 100%);
+    font-size: 14.5px;
+    font-weight: 800;
+    color: var(--ink);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    user-select: none;
+  }}
+  .graphs-drawer summary::-webkit-details-marker {{ display: none; }}
+  .drawer-hint {{ font-size: 12.5px; font-weight: 600; color: var(--muted); }}
+  .graphs-content {{ padding: 14px 18px 18px; border-top: 1px solid var(--border); }}
+  .graphs-toolbar {{
+    display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap;
+    gap: 12px; margin-bottom: 14px;
+  }}
+  .toggle-group {{ display: inline-flex; background: #f1f5f9; padding: 3px; border-radius: 9px; border: 1px solid #cbd5e1; }}
+  .tbtn {{
+    border: none; background: transparent; padding: 6px 14px; border-radius: 7px;
+    font-size: 13px; font-weight: 700; color: #475569; cursor: pointer;
+  }}
+  .tbtn.active {{ background: #1d4ed8; color: #ffffff; }}
+  .chart-legend {{ display: flex; flex-wrap: wrap; gap: 14px; font-size: 13px; font-weight: 700; color: var(--ink-soft); }}
+  .leg-item {{ display: inline-flex; align-items: center; gap: 6px; }}
+  .leg-swatch {{ width: 14px; height: 4px; border-radius: 2px; display: inline-block; }}
+
+  .charts-grid {{
+    display: grid;
+    grid-template-columns: repeat(2, 1fr);
+    gap: 14px;
+  }}
+  .chart-card {{
+    background: #f8fafc;
+    border: 1px solid #e2e8f0;
+    border-radius: 12px;
+    padding: 12px 14px;
+    position: relative;
+  }}
+  .chart-title {{ font-size: 14px; font-weight: 800; color: var(--ink); margin-bottom: 2px; }}
+  .chart-sub {{ font-size: 12px; color: var(--muted); margin-bottom: 8px; }}
+  .chart-svg-wrap {{ width: 100%; position: relative; }}
+  .chart-svg {{ width: 100%; height: auto; display: block; }}
+  .chart-tooltip {{
+    position: absolute;
+    pointer-events: none;
+    background: rgba(15, 23, 42, 0.94);
+    color: #f8fafc;
+    padding: 7px 10px;
+    border-radius: 8px;
+    font-size: 12px;
+    line-height: 1.4;
+    box-shadow: 0 6px 18px rgba(15, 23, 42, 0.22);
+    display: none;
+    z-index: 10;
+    white-space: nowrap;
+  }}
+
+  /* Map Preview Modal */
+  .modal-backdrop {{
+    display: none;
+    position: fixed;
+    inset: 0;
+    background: rgba(15, 23, 42, 0.65);
+    align-items: center;
+    justify-content: center;
+    z-index: 1000;
+    padding: 24px;
+  }}
+  .modal-backdrop.open {{ display: flex; }}
+  .modal-card {{
+    background: #ffffff;
+    border-radius: 14px;
+    max-width: 680px;
+    width: 100%;
+    overflow: hidden;
+    box-shadow: 0 20px 50px rgba(0, 0, 0, 0.35);
+  }}
+  .modal-head {{
+    padding: 12px 16px;
+    background: #f8fafc;
+    border-bottom: 1px solid #e2e8f0;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }}
+  .modal-head h3 {{ font-size: 16px; font-weight: 800; color: var(--ink); }}
+  .modal-actions {{ display: flex; align-items: center; gap: 12px; }}
+  .map-wiki-link {{ font-size: 13px; font-weight: 700; color: #1d4ed8; text-decoration: none; }}
+  .map-wiki-link:hover {{ text-decoration: underline; }}
+  .modal-close {{
+    background: #e2e8f0; border: none; width: 28px; height: 28px; border-radius: 8px;
+    font-size: 18px; font-weight: 700; cursor: pointer; color: #0f172a;
+  }}
+  .modal-img-wrap {{ padding: 16px; background: #0f172a; display: flex; justify-content: center; }}
+  .modal-img-wrap img {{ max-width: 100%; max-height: 70vh; border-radius: 8px; image-rendering: auto; }}
 </style>
 </head>
 <body>
   <div class="dashboard">
     <header class="top-bar">
       <div class="top-left">
-        <h1>{esc(match_data["map"])}</h1>
+        <a class="map-title-link" href="{esc(map_url)}" target="_blank" rel="noopener" title="Open map layout &amp; stats on Liquipedia">
+          {esc(match_data["map"])} <span class="ext-icon">&nearr;</span>
+        </a>
+        {map_preview_btn}
         <span class="pill mode">{esc(game_type)}</span>
         <span class="pill {result_cls}">{result_label}</span>
-        <span style="color:#475569;font-size:14px;font-weight:600;">{esc(matchup_text)}</span>
+        <span style="color:#475569;font-size:13.5px;font-weight:600;">{esc(matchup_text)}</span>
       </div>
       <div class="top-right">
         <span>Length: <strong>{esc(match_data["length_mmss"])}</strong></span>
         <span>Match Date: <strong>{esc(date_display)}</strong></span>
+        <button type="button" class="graphs-jump-btn" onclick="openGraphs()">Match Graphs &darr;</button>
         <a class="back-link" href="../index.html">&larr; All Reports</a>
       </div>
     </header>
@@ -1678,6 +2038,180 @@ def render_html_report(
       </div>
     </footer>
   </div>
+
+  <section class="below-fold" id="graphsSection">
+    <details class="graphs-drawer" id="graphsDrawer">
+      <summary>
+        <span>Match Graphs &mdash; Army Value, Resource Collection Rate, Workers &amp; Unspent Bank</span>
+        <span class="drawer-hint">Click to expand / collapse below-the-fold SC2 post-game charts</span>
+      </summary>
+      <div class="graphs-content">
+        <div class="graphs-toolbar">
+          <div class="toggle-group">
+            <button type="button" class="tbtn active" id="btnTeams" onclick="setChartScope('teams')">Team Totals</button>
+            <button type="button" class="tbtn" id="btnPlayers" onclick="setChartScope('players')">Per Player</button>
+          </div>
+          <div class="chart-legend" id="chartLegend"></div>
+        </div>
+        <div class="charts-grid">
+          <div class="chart-card">
+            <div class="chart-title">Army Value Over Time</div>
+            <div class="chart-sub">Active army minerals + vespene value</div>
+            <div class="chart-svg-wrap" id="chart-army"></div>
+          </div>
+          <div class="chart-card">
+            <div class="chart-title">Resource Collection Rate (Income/min)</div>
+            <div class="chart-sub">Combined mineral + vespene income rate</div>
+            <div class="chart-svg-wrap" id="chart-income"></div>
+          </div>
+          <div class="chart-card">
+            <div class="chart-title">Active Workers Over Time</div>
+            <div class="chart-sub">Harvester count across the match</div>
+            <div class="chart-svg-wrap" id="chart-workers"></div>
+          </div>
+          <div class="chart-card">
+            <div class="chart-title">Unspent Resources (Floating Bank)</div>
+            <div class="chart-sub">Unspent minerals + vespene (lower = tighter macro)</div>
+            <div class="chart-svg-wrap" id="chart-bank"></div>
+          </div>
+        </div>
+      </div>
+    </details>
+  </section>
+
+  {map_modal_html}
+
+<script>
+  const CHART_DATA = {chart_json_safe};
+  let currentScope = 'teams';
+
+  function openGraphs() {{
+    const d = document.getElementById('graphsDrawer');
+    d.open = true;
+    renderAllCharts();
+    document.getElementById('graphsSection').scrollIntoView({{ behavior: 'smooth' }});
+  }}
+
+  function openMapModal() {{
+    const m = document.getElementById('mapModal');
+    if (m) m.classList.add('open');
+  }}
+  function closeMapModal(ev) {{
+    const m = document.getElementById('mapModal');
+    if (!m) return;
+    if (!ev || ev.target === m) m.classList.remove('open');
+  }}
+  document.addEventListener('keydown', (e) => {{ if (e.key === 'Escape') closeMapModal(); }});
+
+  function setChartScope(scope) {{
+    currentScope = scope;
+    document.getElementById('btnTeams').classList.toggle('active', scope === 'teams');
+    document.getElementById('btnPlayers').classList.toggle('active', scope === 'players');
+    renderAllCharts();
+  }}
+
+  function renderChart(containerId, metricKey, suffix) {{
+    const wrap = document.getElementById(containerId);
+    const seriesList = CHART_DATA[currentScope] || [];
+    const labels = CHART_DATA.labels || [];
+    const n = labels.length;
+    if (!wrap || n < 2 || !seriesList.length) {{
+      if (wrap) wrap.innerHTML = '<div style="color:#64748b;font-size:13px;padding:24px 0;">Not enough time-series data for this match.</div>';
+      return;
+    }}
+
+    const W = 760, H = 230;
+    const padL = 56, padR = 16, padT = 12, padB = 28;
+    const plotW = W - padL - padR;
+    const plotH = H - padT - padB;
+
+    let maxVal = 1;
+    seriesList.forEach(s => s[metricKey].forEach(v => {{ if (v > maxVal) maxVal = v; }}));
+    // Nice ceiling
+    const mag = Math.pow(10, Math.floor(Math.log10(maxVal)));
+    maxVal = Math.ceil(maxVal / mag) * mag;
+
+    const xOf = (i) => padL + (i / Math.max(n - 1, 1)) * plotW;
+    const yOf = (v) => padT + plotH - (v / maxVal) * plotH;
+
+    let grid = '';
+    for (let g = 0; g <= 4; g++) {{
+      const val = Math.round((maxVal * g) / 4);
+      const y = yOf(val);
+      grid += `<line x1="${{padL}}" y1="${{y}}" x2="${{W - padR}}" y2="${{y}}" stroke="#e2e8f0" stroke-width="1"/>`;
+      grid += `<text x="${{padL - 8}}" y="${{y + 4}}" text-anchor="end" fill="#64748b" font-size="11" font-family="Consolas,monospace">${{val.toLocaleString()}}</text>`;
+    }}
+
+    const tickCount = Math.min(6, n);
+    for (let k = 0; k < tickCount; k++) {{
+      const idx = Math.round(k * (n - 1) / Math.max(tickCount - 1, 1));
+      const x = xOf(idx);
+      grid += `<text x="${{x}}" y="${{H - 8}}" text-anchor="middle" fill="#64748b" font-size="11" font-family="Consolas,monospace">${{labels[idx]}}</text>`;
+    }}
+
+    let paths = '';
+    seriesList.forEach(s => {{
+      const pts = s[metricKey].map((v, i) => `${{xOf(i).toFixed(1)}},${{yOf(v).toFixed(1)}}`).join(' ');
+      paths += `<polyline fill="none" stroke="${{s.color}}" stroke-width="2.6" stroke-linejoin="round" stroke-linecap="round" points="${{pts}}"/>`;
+    }});
+
+    wrap.innerHTML = `
+      <svg class="chart-svg" viewBox="0 0 ${{W}} ${{H}}">
+        ${{grid}}
+        ${{paths}}
+        <line class="hover-line" x1="0" y1="${{padT}}" x2="0" y2="${{padT + plotH}}" stroke="#94a3b8" stroke-dasharray="4 3" stroke-width="1.2" visibility="hidden"/>
+        <rect class="hover-zone" x="${{padL}}" y="${{padT}}" width="${{plotW}}" height="${{plotH}}" fill="transparent"/>
+      </svg>
+      <div class="chart-tooltip"></div>
+    `;
+
+    const svg = wrap.querySelector('svg');
+    const hoverLine = wrap.querySelector('.hover-line');
+    const zone = wrap.querySelector('.hover-zone');
+    const tip = wrap.querySelector('.chart-tooltip');
+
+    zone.addEventListener('mousemove', (ev) => {{
+      const rect = svg.getBoundingClientRect();
+      const relX = ((ev.clientX - rect.left) / rect.width) * W;
+      const frac = Math.max(0, Math.min(1, (relX - padL) / plotW));
+      const idx = Math.round(frac * (n - 1));
+      const cx = xOf(idx);
+      hoverLine.setAttribute('x1', cx);
+      hoverLine.setAttribute('x2', cx);
+      hoverLine.setAttribute('visibility', 'visible');
+
+      const rows = seriesList.map(s =>
+        `<div><span style="display:inline-block;width:9px;height:9px;border-radius:50%;background:${{s.color}};margin-right:6px;"></span>${{s.label}}: <strong>${{s[metricKey][idx].toLocaleString()}}${{suffix}}</strong></div>`
+      ).join('');
+      tip.innerHTML = `<div style="font-weight:800;margin-bottom:3px;color:#93c5fd;">${{labels[idx]}}</div>${{rows}}`;
+      tip.style.display = 'block';
+      const px = ev.clientX - rect.left;
+      const py = ev.clientY - rect.top;
+      const leftPos = (px > rect.width * 0.62) ? Math.max(8, px - tip.offsetWidth - 14) : (px + 14);
+      tip.style.left = leftPos + 'px';
+      tip.style.top = Math.max(6, py - 24) + 'px';
+    }});
+    zone.addEventListener('mouseleave', () => {{
+      hoverLine.setAttribute('visibility', 'hidden');
+      tip.style.display = 'none';
+    }});
+  }}
+
+  function renderAllCharts() {{
+    const seriesList = CHART_DATA[currentScope] || [];
+    document.getElementById('chartLegend').innerHTML = seriesList.map(s =>
+      `<span class="leg-item"><span class="leg-swatch" style="background:${{s.color}};"></span>${{s.label}}</span>`
+    ).join('');
+    renderChart('chart-army', 'army', '');
+    renderChart('chart-income', 'income', '/m');
+    renderChart('chart-workers', 'workers', ' wk');
+    renderChart('chart-bank', 'bank', '');
+  }}
+
+  document.getElementById('graphsDrawer').addEventListener('toggle', (e) => {{
+    if (e.target.open) renderAllCharts();
+  }});
+</script>
 </body>
 </html>
 """
@@ -1691,12 +2225,10 @@ def archive_destination(path: Path, match_date, cfg: AppConfig) -> Path:
 
     clean_stem = path.stem.removesuffix(ANALYZED_SUFFIX)
     clean_stem = re.sub(r"^\d{4}-\d{2}-\d{2}_\d{4}_", "", clean_stem)
-    # Remove trailing SC2 duplicate counter like " (6)" since timestamp guarantees uniqueness
     clean_stem = re.sub(r"\s*\(\d+\)$", "", clean_stem).strip()
     dated_name = f"{local_dt.strftime('%Y-%m-%d_%H%M')}_{clean_stem}{path.suffix}"
     dest = month_dir / dated_name
 
-    # Extra safety if two matches ever share the exact same minute and map
     counter = 2
     while dest.exists() and dest.resolve() != path.resolve():
         dest = month_dir / f"{local_dt.strftime('%Y-%m-%d_%H%M')}_{clean_stem}_{counter}{path.suffix}"
@@ -1706,7 +2238,6 @@ def archive_destination(path: Path, match_date, cfg: AppConfig) -> Path:
 
 def mark_replay_analyzed(path: Path, cfg: AppConfig, match_date=None) -> Path:
     if cfg.rename_mode == "move":
-        # If already inside _Analyzed, leave in place
         try:
             path.resolve().relative_to(cfg.archive_dir.resolve())
             return path
@@ -1725,7 +2256,6 @@ def mark_replay_analyzed(path: Path, cfg: AppConfig, match_date=None) -> Path:
 
 
 def handle_short_replay(path: Path, cfg: AppConfig) -> str:
-    """Apply configured SHORT_REPLAY_ACTION (delete | move | keep) to <min-seconds replays."""
     if cfg.short_replay_action == "delete":
         path.unlink(missing_ok=True)
         return "deleted"
@@ -1742,7 +2272,6 @@ def handle_short_replay(path: Path, cfg: AppConfig) -> str:
 
 
 def prune_old_archived_replays(cfg: AppConfig) -> int:
-    """Delete archived replays older than RETENTION_DAYS if configured (>0)."""
     if cfg.retention_days <= 0 or not cfg.archive_dir.exists():
         return 0
     cutoff = time.time() - (cfg.retention_days * 86400)
@@ -1755,7 +2284,6 @@ def prune_old_archived_replays(cfg: AppConfig) -> int:
 
 
 def cleanup_replay_folder(cfg: AppConfig, min_seconds: int) -> None:
-    """Organize already-analyzed replays into _Analyzed/YYYY-MM/ and handle short instant-leave games."""
     if not cfg.replay_dir.exists():
         raise SystemExit(f"REPLAY_DIR does not exist: {cfg.replay_dir}")
 
@@ -1791,6 +2319,66 @@ def cleanup_replay_folder(cfg: AppConfig, min_seconds: int) -> None:
         f"Pruned (>{cfg.retention_days}d): {pruned} | "
         f"Un-analyzed remaining in root: {remaining_pending}"
     )
+
+
+def recalc_epm_for_existing_reports(conn: sqlite3.Connection, cfg: AppConfig) -> int:
+    """
+    Recompute race-fair APM/EPM, graph_series, and minimap PNGs from local archived replays
+    for all existing JSON reports (zero Gemini API calls), then resync SQLite & index.html.
+    """
+    # Build lookup of all local replay files (root + _Analyzed) by UTC match timestamp + map
+    replay_lookup: dict[tuple[str, str], Path] = {}
+    search_files = list(cfg.replay_dir.glob("*.SC2Replay"))
+    if cfg.archive_dir.exists():
+        search_files.extend(cfg.archive_dir.rglob("*.SC2Replay"))
+
+    for rp in search_files:
+        try:
+            hdr = sc2reader.load_replay(str(rp), load_level=2)
+            dt_obj = parse_to_local_dt(hdr.date, cfg.tz)
+            if dt_obj:
+                k = (dt_obj.astimezone(timezone.utc).strftime("%Y%m%d_%H%M%S"), hdr.map_name)
+                replay_lookup[k] = rp
+        except Exception:
+            continue
+
+    updated = 0
+    for jp in sorted(cfg.json_dir.glob("*.json")):
+        try:
+            data = json.loads(jp.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        dt_obj = parse_to_local_dt(data.get("date"), cfg.tz)
+        if not dt_obj:
+            continue
+        k = (dt_obj.astimezone(timezone.utc).strftime("%Y%m%d_%H%M%S"), data.get("map", ""))
+        rp = replay_lookup.get(k)
+        if not rp:
+            continue
+        try:
+            fresh = parse_replay(rp, cfg)
+            fresh_by_name = {p["name"].lower(): p for p in fresh["players"]}
+            for p in data.get("players", []):
+                fp = fresh_by_name.get(p["name"].lower())
+                if fp:
+                    p["avg_apm"] = fp["avg_apm"]
+                    p["avg_epm"] = fp["avg_epm"]
+                    p["epm_efficiency_pct"] = fp["epm_efficiency_pct"]
+                    p["graph_series"] = fp["graph_series"]
+            data["map_hash"] = fresh.get("map_hash")
+            data["map_url"] = fresh.get("map_url")
+            data["minimap_png"] = fresh.get("minimap_png")
+            data["date_local"] = fresh.get("date_local")
+            jp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+            updated += 1
+        except Exception as exc:
+            print(f"Could not recalc {jp.name}: {exc}")
+
+    conn.execute("DELETE FROM matches")
+    conn.commit()
+    sync_existing_jsons_to_db(conn, cfg)
+    build_index_html(conn, cfg)
+    return updated
 
 
 # --- INDEX & CAREER INSIGHTS DASHBOARD ---
@@ -1844,7 +2432,6 @@ def build_career_card_html(conn: sqlite3.Connection, player_name: str, display_l
             cls = "trend-down"
         return f'<span class="trend-chip {cls}">{esc(label)} {val_str}</span>'
 
-    # Race breakdown
     race_counts: dict[str, list[int]] = {}
     for r in rows:
         rc = r["race"]
@@ -1896,11 +2483,8 @@ def build_index_html(conn: sqlite3.Connection, cfg: AppConfig) -> Path:
         else (cfg.ally_player or "Teammate")
     )
 
-    matches = conn.execute(
-        "SELECT * FROM matches ORDER BY match_date_utc DESC"
-    ).fetchall()
+    matches = conn.execute("SELECT * FROM matches ORDER BY match_date_utc DESC").fetchall()
 
-    # Load player stats grouped by match_id
     stats_by_match: dict[int, list[sqlite3.Row]] = {}
     for row in conn.execute("SELECT * FROM player_match_stats").fetchall():
         stats_by_match.setdefault(int(row["match_id"]), []).append(row)
@@ -1912,7 +2496,6 @@ def build_index_html(conn: sqlite3.Connection, cfg: AppConfig) -> Path:
     total_tokens_all = sum(int(m["total_tokens"] or 0) for m in matches)
     total_cost_all = sum(float(m["est_cost_usd"] or 0.0) for m in matches)
 
-    # Map performance breakdown
     map_rows = conn.execute(
         """
         SELECT map_name,
@@ -1926,9 +2509,10 @@ def build_index_html(conn: sqlite3.Connection, cfg: AppConfig) -> Path:
         """
     ).fetchall()
     map_chips = "".join(
-        f'<span class="map-chip"><strong>{esc(r["map_name"])}</strong> '
+        f'<a class="map-chip" href="{esc(liquipedia_map_url(r["map_name"]))}" target="_blank" rel="noopener">'
+        f'<strong>{esc(r["map_name"])}</strong> '
         f'{r["wins"]}W-{r["losses"]}L '
-        f'({round(r["wins"] / max(r["wins"] + r["losses"], 1) * 100)}%)</span>'
+        f'({round(r["wins"] / max(r["wins"] + r["losses"], 1) * 100)}%) &nearr;</a>'
         for r in map_rows
     )
 
@@ -2056,7 +2640,11 @@ def build_index_html(conn: sqlite3.Connection, cfg: AppConfig) -> Path:
     padding: 10px 14px; margin-bottom: 14px; display: flex; align-items: center;
     flex-wrap: wrap; gap: 8px; font-size: 12.5px;
   }}
-  .map-chip {{ background: #f8fafc; border: 1px solid #e2e8f0; padding: 3px 9px; border-radius: 8px; color: #334155; }}
+  .map-chip {{
+    background: #f8fafc; border: 1px solid #e2e8f0; padding: 3px 9px; border-radius: 8px;
+    color: #334155; text-decoration: none;
+  }}
+  .map-chip:hover {{ border-color: #93c5fd; background: #eff6ff; color: #1e3a8a; }}
 
   .filters {{ display: flex; gap: 8px; }}
   .btn {{
@@ -2116,7 +2704,7 @@ def build_index_html(conn: sqlite3.Connection, cfg: AppConfig) -> Path:
   </div>
 
   <div class="map-bar">
-    <span class="cr-lbl">Map Performance:</span>
+    <span class="cr-lbl">Map Performance (click for Liquipedia layout):</span>
     {map_chips}
   </div>
 
@@ -2186,9 +2774,14 @@ def parse_args() -> argparse.Namespace:
         help="Backfill existing JSON reports into sc2_coaching.db and rebuild index.html without calling Gemini.",
     )
     group.add_argument(
+        "--recalc-epm",
+        action="store_true",
+        help="Recompute race-fair APM/EPM, graph series, and minimap previews for all archived replays (no API calls).",
+    )
+    group.add_argument(
         "--cleanup",
         action="store_true",
-        help="Move already-analyzed replays into _Analyzed/YYYY-MM/, handle <min-seconds games, and prune old archives if RETENTION_DAYS > 0.",
+        help="Move already-analyzed replays into _Analyzed/YYYY-MM/, handle <min-seconds games, and prune old archives.",
     )
     parser.add_argument(
         "--mode",
@@ -2218,8 +2811,9 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
+    offline_mode = args.sync_db or args.cleanup or args.recalc_epm
     cfg = load_config(
-        require_api_key=not (args.sync_db or args.cleanup),
+        require_api_key=not offline_mode,
         require_replay_dir=not args.sync_db,
     )
 
@@ -2231,8 +2825,15 @@ def main() -> None:
     cfg.html_dir.mkdir(parents=True, exist_ok=True)
     conn = init_db(cfg.db_path)
 
+    if args.recalc_epm:
+        updated = recalc_epm_for_existing_reports(conn, cfg)
+        conn.close()
+        print(f"Recalculated race-fair APM/EPM & map visuals for {updated} replay(s); rebuilt {cfg.index_html}")
+        if not args.no_open:
+            webbrowser.open(cfg.index_html.resolve().as_uri())
+        return
+
     if args.sync_db:
-        # Clear legacy keys before full clean resync so match keys stay normalized
         conn.execute("DELETE FROM matches")
         conn.commit()
         synced = sync_existing_jsons_to_db(conn, cfg)
@@ -2244,11 +2845,12 @@ def main() -> None:
             webbrowser.open(index_path.resolve().as_uri())
         return
 
-    # Fast failover per model so quota/overload errors cascade cleanly
+    # 90s timeout for flagship thinking models, fast 2-attempt failover on quota/overload
     client = genai.Client(
         api_key=cfg.api_key,
         http_options=types.HttpOptions(
-            retry_options=types.HttpRetryOptions(attempts=2, initial_delay=1.5, max_delay=5.0)
+            timeout=90_000,
+            retry_options=types.HttpRetryOptions(attempts=2, initial_delay=1.5, max_delay=5.0),
         ),
     )
 
@@ -2259,6 +2861,10 @@ def main() -> None:
         candidate = Path(args.file)
         if not candidate.is_absolute():
             candidate = cfg.replay_dir / args.file
+            if not candidate.exists() and cfg.archive_dir.exists():
+                matches_found = list(cfg.archive_dir.rglob(args.file))
+                if matches_found:
+                    candidate = matches_found[0]
         if not candidate.exists():
             conn.close()
             raise SystemExit(f"Replay file not found: {candidate}")
@@ -2313,7 +2919,6 @@ def main() -> None:
             match_data = parse_replay(replay_path, cfg)
             current_key = match_unique_key(match_data["file"], match_data["date"], cfg.tz)
 
-            # Preload compact career context from SQLite for coached players
             career_context: dict = {}
             for p in match_data["players"]:
                 if p["name"].lower() in {cfg.primary_player.lower(), cfg.ally_player.lower()}:
@@ -2338,7 +2943,7 @@ def main() -> None:
             )
 
             stamp = datetime.now(cfg.tz).strftime("%Y%m%d_%H%M%S")
-            clean_stem = replay_path.stem.removesuffix(ANALYZED_SUFFIX)
+            clean_stem = re.sub(r"^\d{4}-\d{2}-\d{2}_\d{4}_", "", replay_path.stem.removesuffix(ANALYZED_SUFFIX))
             safe_stem = re.sub(r"[^A-Za-z0-9_-]+", "_", clean_stem).strip("_")
             base_name = f"{stamp}_{safe_stem}"
 
