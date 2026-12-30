@@ -113,4 +113,4 @@ SC2_Coaching/
 
 ## Example Report
 
-![Example 1080p post-match coaching dashboard](main/example_report.png)
+![Example 1080p post-match coaching dashboard]([main/example_report.png](https://github.com/RustedGears18/SC2_Replay_Analyzer/blob/main/example_report.png))
