@@ -104,12 +104,10 @@ SC2_Coaching/
 
 ## Tips for Post-Match & Dual-Monitor Play
 
-- **1-Click Desktop Launcher:** Save a `.bat` file on your Desktop (and optionally bind a hotkey via *Properties → Shortcut key*):
-  ```bat
-  @echo off
-  cd /d C:\Path\To\SC2_Replay_Analyzer
-  C:\Path\To\venv\Scripts\python.exe analyze_matches.py
-  ```
+- **1-Click Desktop Launcher (`run_analyzer.bat`):**
+  1. Right-click `run_analyzer.bat` in the repo folder → **Show more options → Send to → Desktop (create shortcut)**.
+  2. Double-click the Desktop shortcut after any match (it automatically uses `.venv\Scripts\python.exe`, runs `analyze_matches.py`, opens the report, and pauses if an error occurs).
+  3. *(Optional)* Right-click the Desktop shortcut → **Properties → Shortcut key** to bind a global hotkey (e.g., `Ctrl + Alt + S`), or create a second shortcut with `--all` added to **Target** for batch catch-ups.
 - **Second Monitor While Playing SC2 Fullscreen:**
   - Set StarCraft II to **Options → Graphics → Display Mode → Windowed (Fullscreen)** and **Mouse & Keyboard → Confine Mouse Cursor → Smart**.
   - Keep a browser window parked on Monitor 2. New reports open directly on Monitor 2 without minimizing SC2 on Monitor 1.
