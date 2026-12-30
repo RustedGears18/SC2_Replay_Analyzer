@@ -29,7 +29,7 @@ Drop it on your machine, point `.env` at your StarCraft II `Replays\Multiplayer`
 ### 1. Clone & install dependencies
 
 ```powershell
-git clone <your-repo-url>
+git clone https://github.com/RustedGears18/SC2_Replay_Analyzer.git
 cd SC2_Replay_Analyzer
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
