@@ -1,0 +1,8 @@
+.env
+__pycache__/
+*.pyc
+.vscode/
+PROJECT_NOTES.md
+*.db
+*.sqlite
+*.sqlite3
