@@ -109,3 +109,8 @@ SC2_Coaching/
   - Set StarCraft II to **Options → Graphics → Display Mode → Windowed (Fullscreen)** and **Mouse & Keyboard → Confine Mouse Cursor → Smart**.
   - Keep a browser window parked on Monitor 2. New reports open directly on Monitor 2 without minimizing SC2 on Monitor 1.
   - If you prefer **true exclusive Fullscreen**, run with `--no-open` and refresh `index.html` on Monitor 2 between matches so Windows never steals focus from SC2.
+
+
+## Example Report
+
+![Example 1080p post-match coaching dashboard](docs/example_report.png)
