@@ -1,4 +1,4 @@
-"""
+r"""
 SC2 Replay Analyzer — Post-Match Coaching Reports & Career Analytics
 ====================================================================
 
@@ -18,7 +18,9 @@ Environment (.env) Setup:
     TIMEZONE           (optional) IANA timezone (default: America/Denver — US Mountain)
     GEMINI_MODELS      (optional) Comma-separated model cascade, best model first
     THINKING_LEVEL     (optional) LOW, MEDIUM, or HIGH (default: MEDIUM)
-    RENAME_MODE        (optional) "suffix" (_analyzed in place) or "move" (_Analyzed folder)
+    RENAME_MODE        (optional) "move" (_Analyzed\YYYY-MM\, default) or "suffix" (_analyzed in place)
+    SHORT_REPLAY_ACTION (optional) What to do with <min-seconds replays: "delete" (default), "move" (_Skipped\), or "keep"
+    RETENTION_DAYS     (optional) Auto-delete archived replays older than N days during cleanup (0 = keep forever)
 """
 
 import argparse
@@ -102,6 +104,9 @@ class AppConfig:
     models: list[str]
     thinking_level: types.ThinkingLevel
     rename_mode: str
+    short_replay_action: str
+    retention_days: int
+    skipped_dir: Path
 
 
 def load_config(require_api_key: bool = True, require_replay_dir: bool = True) -> AppConfig:
@@ -150,9 +155,18 @@ def load_config(require_api_key: bool = True, require_replay_dir: bool = True) -
     }
     thinking_level = level_map.get(level_str, types.ThinkingLevel.MEDIUM)
 
-    rename_mode = (os.getenv("RENAME_MODE") or "suffix").strip().lower()
+    rename_mode = (os.getenv("RENAME_MODE") or "move").strip().lower()
     if rename_mode not in {"suffix", "move"}:
-        rename_mode = "suffix"
+        rename_mode = "move"
+
+    short_replay_action = (os.getenv("SHORT_REPLAY_ACTION") or "delete").strip().lower()
+    if short_replay_action not in {"delete", "move", "keep"}:
+        short_replay_action = "delete"
+
+    try:
+        retention_days = max(0, int((os.getenv("RETENTION_DAYS") or "0").strip()))
+    except ValueError:
+        retention_days = 0
 
     return AppConfig(
         api_key=api_key,
@@ -171,6 +185,9 @@ def load_config(require_api_key: bool = True, require_replay_dir: bool = True) -
         models=models,
         thinking_level=thinking_level,
         rename_mode=rename_mode,
+        short_replay_action=short_replay_action,
+        retention_days=retention_days,
+        skipped_dir=replay_dir / "_Skipped",
     )
 
 
@@ -414,10 +431,21 @@ def extract_extra_player_metrics(pdata: dict) -> dict:
 
 
 def canonical_replay_name(name: str) -> str:
-    """Strip _analyzed suffix so re-analyzed replays update the same DB match row."""
+    """Strip _analyzed suffix and any leading YYYY-MM-DD_HHMM_ archive prefix."""
     p = Path(name)
     stem = p.stem.removesuffix(ANALYZED_SUFFIX)
+    stem = re.sub(r"^\d{4}-\d{2}-\d{2}_\d{4}_", "", stem)
     return f"{stem}{p.suffix}"
+
+
+def match_unique_key(raw_file: str, raw_date, tz: ZoneInfo) -> str:
+    """Unique match key combining UTC match timestamp and replay name so SC2 map-name reuse never collides."""
+    canon = canonical_replay_name(raw_file)
+    dt_obj = parse_to_local_dt(raw_date, tz)
+    if dt_obj:
+        stamp = dt_obj.astimezone(timezone.utc).strftime("%Y%m%d_%H%M%S")
+        return f"{stamp}_{canon}"
+    return canon
 
 
 def upsert_match_to_db(
@@ -433,8 +461,8 @@ def upsert_match_to_db(
     primary_p = next((p for p in players if p.get("name", "").lower() == primary_key), None)
     ally_p = next((p for p in players if ally_key and p.get("name", "").lower() == ally_key), None)
 
-    replay_file = canonical_replay_name(record.get("file") or json_filename)
     raw_date = record.get("date") or ""
+    replay_file = match_unique_key(record.get("file") or json_filename, raw_date, cfg.tz)
     local_dt_str = format_local_dt(raw_date, cfg.tz, include_seconds=False)
     local_dt_obj = parse_to_local_dt(raw_date, cfg.tz)
     utc_iso = local_dt_obj.astimezone(timezone.utc).isoformat() if local_dt_obj else str(raw_date)
@@ -595,7 +623,7 @@ def build_player_career_context(
     current_map: str,
     current_race: str,
     current_mode: str,
-    exclude_replay: Optional[str] = None,
+    exclude_key: Optional[str] = None,
 ) -> Optional[dict]:
     """Query compact historical stats from SQLite to preload into Gemini's coaching prompt."""
     pkey = player_name.lower()
@@ -613,8 +641,7 @@ def build_player_career_context(
         (pkey,),
     ).fetchall()
 
-    canon_exclude = canonical_replay_name(exclude_replay) if exclude_replay else None
-    hist = [r for r in rows if r["replay_file"] != canon_exclude]
+    hist = [r for r in rows if r["replay_file"] != exclude_key]
     if not hist:
         return None
 
@@ -645,7 +672,7 @@ def build_player_career_context(
         ORDER BY cnt DESC
         LIMIT 3
         """,
-        (pkey, canon_exclude, canon_exclude),
+        (pkey, exclude_key, exclude_key),
     ).fetchall()
 
     avg_exp = avg([r["first_expansion_sec"] for r in hist])
@@ -1656,19 +1683,114 @@ def render_html_report(
 """
 
 
-def mark_replay_analyzed(path: Path, cfg: AppConfig) -> Path:
-    if path.stem.endswith(ANALYZED_SUFFIX):
-        return path
+def archive_destination(path: Path, match_date, cfg: AppConfig) -> Path:
+    """Compute collision-free destination under _Analyzed/YYYY-MM/YYYY-MM-DD_HHMM_<Name>.SC2Replay."""
+    local_dt = parse_to_local_dt(match_date, cfg.tz) or datetime.fromtimestamp(path.stat().st_mtime, tz=cfg.tz)
+    month_dir = cfg.archive_dir / local_dt.strftime("%Y-%m")
+    month_dir.mkdir(parents=True, exist_ok=True)
+
+    clean_stem = path.stem.removesuffix(ANALYZED_SUFFIX)
+    clean_stem = re.sub(r"^\d{4}-\d{2}-\d{2}_\d{4}_", "", clean_stem)
+    # Remove trailing SC2 duplicate counter like " (6)" since timestamp guarantees uniqueness
+    clean_stem = re.sub(r"\s*\(\d+\)$", "", clean_stem).strip()
+    dated_name = f"{local_dt.strftime('%Y-%m-%d_%H%M')}_{clean_stem}{path.suffix}"
+    dest = month_dir / dated_name
+
+    # Extra safety if two matches ever share the exact same minute and map
+    counter = 2
+    while dest.exists() and dest.resolve() != path.resolve():
+        dest = month_dir / f"{local_dt.strftime('%Y-%m-%d_%H%M')}_{clean_stem}_{counter}{path.suffix}"
+        counter += 1
+    return dest
+
+
+def mark_replay_analyzed(path: Path, cfg: AppConfig, match_date=None) -> Path:
     if cfg.rename_mode == "move":
-        cfg.archive_dir.mkdir(parents=True, exist_ok=True)
-        dest = cfg.archive_dir / path.name
+        # If already inside _Analyzed, leave in place
+        try:
+            path.resolve().relative_to(cfg.archive_dir.resolve())
+            return path
+        except ValueError:
+            pass
+        dest = archive_destination(path, match_date, cfg)
         shutil.move(str(path), str(dest))
         return dest
 
+    if path.stem.endswith(ANALYZED_SUFFIX):
+        return path
     new_name = f"{path.stem}{ANALYZED_SUFFIX}{path.suffix}"
     dest = path.with_name(new_name)
     path.rename(dest)
     return dest
+
+
+def handle_short_replay(path: Path, cfg: AppConfig) -> str:
+    """Apply configured SHORT_REPLAY_ACTION (delete | move | keep) to <min-seconds replays."""
+    if cfg.short_replay_action == "delete":
+        path.unlink(missing_ok=True)
+        return "deleted"
+    if cfg.short_replay_action == "move":
+        cfg.skipped_dir.mkdir(parents=True, exist_ok=True)
+        dest = cfg.skipped_dir / path.name
+        counter = 2
+        while dest.exists():
+            dest = cfg.skipped_dir / f"{path.stem}_{counter}{path.suffix}"
+            counter += 1
+        shutil.move(str(path), str(dest))
+        return f"moved to {dest.relative_to(cfg.replay_dir)}"
+    return "kept"
+
+
+def prune_old_archived_replays(cfg: AppConfig) -> int:
+    """Delete archived replays older than RETENTION_DAYS if configured (>0)."""
+    if cfg.retention_days <= 0 or not cfg.archive_dir.exists():
+        return 0
+    cutoff = time.time() - (cfg.retention_days * 86400)
+    removed = 0
+    for f in cfg.archive_dir.rglob("*.SC2Replay"):
+        if f.stat().st_mtime < cutoff:
+            f.unlink(missing_ok=True)
+            removed += 1
+    return removed
+
+
+def cleanup_replay_folder(cfg: AppConfig, min_seconds: int) -> None:
+    """Organize already-analyzed replays into _Analyzed/YYYY-MM/ and handle short instant-leave games."""
+    if not cfg.replay_dir.exists():
+        raise SystemExit(f"REPLAY_DIR does not exist: {cfg.replay_dir}")
+
+    moved = 0
+    short_handled = 0
+    remaining_pending = 0
+
+    for replay_path in sorted(cfg.replay_dir.glob("*.SC2Replay"), key=lambda f: f.stat().st_mtime):
+        try:
+            header = sc2reader.load_replay(str(replay_path), load_level=2)
+        except Exception as exc:
+            print(f"Skipping unreadable replay {replay_path.name}: {exc}")
+            continue
+
+        if replay_path.stem.endswith(ANALYZED_SUFFIX):
+            dest = archive_destination(replay_path, header.date, cfg)
+            shutil.move(str(replay_path), str(dest))
+            moved += 1
+        elif header.game_length.seconds < min_seconds:
+            action = handle_short_replay(replay_path, cfg)
+            print(
+                f"Short replay ({format_mmss(header.game_length.seconds)} < {min_seconds}s): "
+                f"{replay_path.name} -> {action}"
+            )
+            short_handled += 1
+        else:
+            remaining_pending += 1
+
+    pruned = prune_old_archived_replays(cfg)
+    print(
+        f"Cleanup complete. Archived: {moved} -> {cfg.archive_dir} | "
+        f"Short replays ({cfg.short_replay_action}): {short_handled} | "
+        f"Pruned (>{cfg.retention_days}d): {pruned} | "
+        f"Un-analyzed remaining in root: {remaining_pending}"
+    )
 
 
 # --- INDEX & CAREER INSIGHTS DASHBOARD ---
@@ -2063,6 +2185,11 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Backfill existing JSON reports into sc2_coaching.db and rebuild index.html without calling Gemini.",
     )
+    group.add_argument(
+        "--cleanup",
+        action="store_true",
+        help="Move already-analyzed replays into _Analyzed/YYYY-MM/, handle <min-seconds games, and prune old archives if RETENTION_DAYS > 0.",
+    )
     parser.add_argument(
         "--mode",
         choices=("all", "2v2", "1v1"),
@@ -2092,15 +2219,22 @@ def parse_args() -> argparse.Namespace:
 def main() -> None:
     args = parse_args()
     cfg = load_config(
-        require_api_key=not args.sync_db,
+        require_api_key=not (args.sync_db or args.cleanup),
         require_replay_dir=not args.sync_db,
     )
+
+    if args.cleanup:
+        cleanup_replay_folder(cfg, min_seconds=args.min_seconds)
+        return
 
     cfg.json_dir.mkdir(parents=True, exist_ok=True)
     cfg.html_dir.mkdir(parents=True, exist_ok=True)
     conn = init_db(cfg.db_path)
 
     if args.sync_db:
+        # Clear legacy keys before full clean resync so match keys stay normalized
+        conn.execute("DELETE FROM matches")
+        conn.commit()
         synced = sync_existing_jsons_to_db(conn, cfg)
         index_path = build_index_html(conn, cfg)
         conn.close()
@@ -2165,7 +2299,8 @@ def main() -> None:
             continue
 
         if not args.file and header.game_length.seconds < args.min_seconds:
-            reason = f"{replay_path.name} ({format_mmss(header.game_length.seconds)} < {args.min_seconds}s)"
+            action = handle_short_replay(replay_path, cfg)
+            reason = f"{replay_path.name} ({format_mmss(header.game_length.seconds)} < {args.min_seconds}s, {action})"
             print(f"Skipping short replay: {reason}")
             skipped.append(reason)
             continue
@@ -2176,6 +2311,7 @@ def main() -> None:
         try:
             print(f"Parsing {replay_path.name} ({header.game_type}, {format_mmss(header.game_length.seconds)})...")
             match_data = parse_replay(replay_path, cfg)
+            current_key = match_unique_key(match_data["file"], match_data["date"], cfg.tz)
 
             # Preload compact career context from SQLite for coached players
             career_context: dict = {}
@@ -2187,7 +2323,7 @@ def main() -> None:
                         current_map=match_data["map"],
                         current_race=p["race"],
                         current_mode=match_data["game_type"],
-                        exclude_replay=match_data["file"],
+                        exclude_key=current_key,
                     )
                     if ctx:
                         career_context[p["name"]] = ctx
@@ -2219,7 +2355,7 @@ def main() -> None:
             html_path.write_text(html_content, encoding="utf-8")
 
             upsert_match_to_db(conn, full_record, json_path.name, html_path.name, cfg)
-            archived_path = mark_replay_analyzed(replay_path, cfg)
+            archived_path = mark_replay_analyzed(replay_path, cfg, match_date=match_data["date"])
             analyzed_reports.append(html_path)
 
             cost_note = (
@@ -2240,6 +2376,7 @@ def main() -> None:
                 raise SystemExit(1)
 
     if analyzed_reports:
+        prune_old_archived_replays(cfg)
         index_path = build_index_html(conn, cfg)
         print(f"Updated index: {index_path}")
 

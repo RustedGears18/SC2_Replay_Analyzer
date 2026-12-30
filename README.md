@@ -56,7 +56,9 @@ ALLY_DISPLAY_NAME=TeammateFirstName
 TIMEZONE=America/Denver
 GEMINI_MODELS=gemini-3.8-flash,gemini-3.6-flash,gemini-3.5-flash,gemini-3.5-flash-lite
 THINKING_LEVEL=MEDIUM
-RENAME_MODE=suffix
+RENAME_MODE=move
+SHORT_REPLAY_ACTION=delete
+RETENTION_DAYS=0
 ```
 
 > **Sharing with a 2v2 teammate:** `.env` is excluded by `.gitignore` so personal API keys, paths, Battle.net IDs, and handles never enter Git. Your teammate simply clones the repo, creates their own `.env`, and swaps `PRIMARY_PLAYER` and `ALLY_PLAYER`.
@@ -69,7 +71,7 @@ RENAME_MODE=suffix
 python analyze_matches.py
 ```
 
-This parses the newest replay without `_analyzed`, preloads career history from `sc2_coaching.db`, calls the first available model in `GEMINI_MODELS`, writes trimmed JSON + the HTML report, updates `sc2_coaching.db` and `index.html`, renames the replay with `_analyzed`, and opens the report in your browser.
+This parses the newest replay in `REPLAY_DIR`, preloads career history from `sc2_coaching.db`, calls the first available model in `GEMINI_MODELS`, writes trimmed JSON + the HTML report, updates `sc2_coaching.db` and `index.html`, archives the replay into `_Analyzed\YYYY-MM\YYYY-MM-DD_HHMM_<Map>.SC2Replay` (still browsable inside SC2's Replays tab while keeping the root folder spotless), deletes `<30s` instant-leave games, and opens the report in your browser.
 
 ### Common CLI options
 
@@ -84,6 +86,7 @@ This parses the newest replay without `_analyzed`, preloads career history from 
 | `python analyze_matches.py --min-seconds 60` | Skip replays shorter than 60 seconds |
 | `python analyze_matches.py --no-open` | Generate reports silently without opening the browser |
 | `python analyze_matches.py --sync-db` | Rebuild `sc2_coaching.db` and `index.html` from existing JSONs (no API calls) |
+| `python analyze_matches.py --cleanup` | Move existing `_analyzed` replays into `_Analyzed\YYYY-MM\`, remove `<30s` instant-leave games, and apply `RETENTION_DAYS` |
 
 ## Output Structure
 
